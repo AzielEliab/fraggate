@@ -13,6 +13,8 @@ from fraggate.constants import (
     MAGIC,
     PAPER,
     STATUS_OK,
+    STATUS_RAN_RAISED,
+    STATUS_RAN_UNRECORDED,
     STATUS_REFUSE,
     VERSION,
 )
@@ -412,6 +414,61 @@ class ResultEnvelope:
             error_message=message,
             details=details or {},
             gate=gate,
+            registry_digest=registry_digest,
+            dry_run=call.dry_run if call else False,
+        )
+
+    @classmethod
+    def ran_unrecorded(
+        cls,
+        call: CallEnvelope | None,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        registry_digest: str | None = None,
+        tool: str | None = None,
+        session_id: str | None = None,
+        call_id: str | None = None,
+    ) -> "ResultEnvelope":
+        """Handler ran and the ledger append did not land. Not a clean refuse."""
+        return cls(
+            call_id=call.call_id if call else (call_id or new_id()),
+            session_id=call.session_id if call else (session_id or ""),
+            tool=call.tool if call else (tool or ""),
+            status=STATUS_RAN_UNRECORDED,
+            error_code=code,
+            error_message=message,
+            details=details or {},
+            registry_digest=registry_digest,
+            dry_run=call.dry_run if call else False,
+        )
+
+    @classmethod
+    def ran_raised(
+        cls,
+        call: CallEnvelope | None,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        registry_digest: str | None = None,
+        tool: str | None = None,
+        session_id: str | None = None,
+        call_id: str | None = None,
+    ) -> "ResultEnvelope":
+        """Handler was entered and raised. The ledger append did not land.
+
+        The same-id hold is in memory for this process only.
+        """
+        return cls(
+            call_id=call.call_id if call else (call_id or new_id()),
+            session_id=call.session_id if call else (session_id or ""),
+            tool=call.tool if call else (tool or ""),
+            status=STATUS_RAN_RAISED,
+            error_code=code,
+            error_message=message,
+            details=details or {},
             registry_digest=registry_digest,
             dry_run=call.dry_run if call else False,
         )

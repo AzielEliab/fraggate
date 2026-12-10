@@ -44,6 +44,10 @@ FG_GATE = "FG-GATE"
 FG_EXPORT = "FG-EXPORT"
 FG_ERR = "FG-ERR"
 FRAG_LEDGER_WRITE = "FRAG-LEDGER-WRITE"
+# Handler returned; the ledger append did not land.
+FRAG_LEDGER_WRITE_AFTER_RUN = "FRAG-LEDGER-WRITE-AFTER-RUN"
+# Handler was entered and raised; the ledger append did not land.
+FRAG_LEDGER_WRITE_AFTER_RAISE = "FRAG-LEDGER-WRITE-AFTER-RAISE"
 
 ERROR_CODES = (
     FG_HALLUC_TOOL,
@@ -55,6 +59,8 @@ ERROR_CODES = (
     FG_EXPORT,
     FG_ERR,
     FRAG_LEDGER_WRITE,
+    FRAG_LEDGER_WRITE_AFTER_RUN,
+    FRAG_LEDGER_WRITE_AFTER_RAISE,
 )
 
 GATE_NAMES = (
@@ -71,6 +77,12 @@ BLOCK = "BLOCK"
 
 STATUS_OK = "ok"
 STATUS_REFUSE = "refuse"
+# Handler returned and the ledger append failed. No receipt row was written.
+# The same-id hold lives in this process only.
+STATUS_RAN_UNRECORDED = "ran_unrecorded"
+# Handler was entered and raised, and the ledger append failed.
+# The same-id hold lives in this process only.
+STATUS_RAN_RAISED = "ran_raised"
 
 # Ledger field that marks a refusal-log append/read failure. Exact token, not a substring.
 REFUSAL_LOG_HOLD = "refusal-log"
