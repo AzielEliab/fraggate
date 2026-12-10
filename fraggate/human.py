@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from fraggate.constants import AUTHOR, MAGIC, PAPER, VERSION
+from fraggate.constants import AUTHOR, MAGIC, PAPER, STATUS_RAN_UNRECORDED, VERSION
 from fraggate.envelopes import ResultEnvelope
 
 _NEXT = {
@@ -18,6 +18,7 @@ _NEXT = {
     "FG-EXPORT": "fraggate call <tool> --allow-export",
     "FG-ERR": "fraggate --help",
     "FRAG-LEDGER-WRITE": "fraggate --help",
+    "FRAG-LEDGER-WRITE-AFTER-RUN": "fraggate --help",
 }
 
 _FRIENDLY = {
@@ -171,6 +172,8 @@ def view_for(
     doctor: bool = False,
     ledger_path: str | None = None,
 ) -> HumanView:
+    if result.status == STATUS_RAN_UNRECORDED:
+        return _ran_unrecorded_view(result)
     if doctor:
         return _doctor_view(result, ledger_path=ledger_path)
     if result.status != "ok":
@@ -221,6 +224,25 @@ def _doctor_view(result: ResultEnvelope, *, ledger_path: str | None) -> HumanVie
     return HumanView(
         heading="Fail. This kernel did not report alive.",
         next_command="fraggate --help",
+        ok=False,
+    )
+
+
+def _ran_unrecorded_view(result: ResultEnvelope) -> HumanView:
+    message = (
+        result.error_message
+        or "The handler ran and its receipt wasn't recorded. Do not retry under a new id."
+    ).strip()
+    fields: list[tuple[str, str]] = []
+    if result.error_code:
+        fields.append(("Code", result.error_code))
+    if result.tool:
+        fields.append(("Tool", result.tool))
+    return HumanView(
+        heading=f"Ran, unrecorded. {message}",
+        paragraphs=("Do not retry this call under a new id.",),
+        fields=tuple(fields),
+        next_command=_NEXT.get(result.error_code or "", "fraggate --help"),
         ok=False,
     )
 

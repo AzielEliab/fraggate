@@ -39,9 +39,9 @@ Only legal assertion output. Rule 2. Produced by the kernel, never by a handler.
 | `call_id` | string | yes | Echo of the call |
 | `session_id` | string | yes | Echo of the session |
 | `tool` | string | yes | Echo of the tool (may be empty if envelope never parsed) |
-| `status` | string | yes | `ok` or `refuse` |
-| `result` | object | yes | Handler payload on success; empty on refuse |
-| `error_code` | string \| null | yes | One of the FG-* codes on refuse |
+| `status` | string | yes | `ok`, `refuse`, or `ran_unrecorded`. `ran_unrecorded` means the handler ran and the ledger append failed. That status is the caller result; it is not a ledger row |
+| `result` | object | yes | Handler payload on success; empty on refuse and on `ran_unrecorded` |
+| `error_code` | string \| null | yes | One of the FG-* codes on refuse. `FRAG-LEDGER-WRITE-AFTER-RUN` on `ran_unrecorded` |
 | `error_message` | string \| null | yes | Typed refuse text |
 | `details` | object | yes | Gate report, schema errors, etc. |
 | `claims` | Claim[] | yes | Validated claims |
@@ -132,14 +132,14 @@ When `refusal_path` is set, each refusal appends one line of canonical JSON:
 | --- | --- | --- |
 | `call_id` | string | The refused id. In this file, at most 128 characters. No operator text, intent, or args |
 | `prev_hash` | string | Previous line's `hash`. The first line uses 64 zero hex characters |
-| `hash` | string | SHA-256 of the line without `hash` |
+| `hash` | string | SHA-256 of the exact line bytes with the `hash` field removed |
 | `ts` | string | UTC ISO-8601, `Z` |
 
 The refusal log is hash-linked within the file, not externally anchored.
 
 Records are split on LF only. U+2028, U+2029, and U+0085 inside a `call_id` stay in that record.
 
-Committed lines stay as written. Writers take a POSIX file lock for the whole read-and-append. If an append fails, the file is truncated back to the pre-append offset and synced under that same lock, and the id stays refused for the rest of that process. A final line with no trailing newline is an uncommitted tail: it is dropped, and earlier ids are kept. A damaged line that already ends with a newline fails closed (`FG-ERR`) so the log is not treated as empty. In durable mode, `call_id` over 128 characters is `FG-ERR` and is not stored. Memory-only mode does not apply that cap. The file cap is 1048576 bytes; a new refusal that would pass the cap is `FG-ERR` and is not written. A `call_id` that is empty after `str.strip` (space, U+000B, U+0085, U+2028, U+2029) is `FG-ERR` and is not written. The writer and the loader share that check. A `call_id` that is not valid Unicode text is `FG-ERR`. If the refusal log and the ledger both fail to record the call, the result is `FRAG-LEDGER-WRITE` and the id stays refused in this process. Removing the file drops the ids. The `fraggate` command does not set a refusal log. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
+Committed lines stay as written. Writers take a POSIX file lock for the whole read-and-append. If an append fails, the file is truncated back to the pre-append offset and synced under that same lock, and the id stays refused for the rest of that process. A final line with no trailing newline is an uncommitted tail: it is dropped, and earlier ids are kept. A damaged line that already ends with a newline fails closed (`FG-ERR`) so the log is not treated as empty. In durable mode, `call_id` over 128 characters is `FG-ERR` and is not stored. Memory-only mode does not apply that cap. The file cap is 1048576 bytes; a new refusal that would pass the cap is `FG-ERR` and is not written. A new `call_id` that is empty after `str.strip` (space, U+000B, U+0085, U+2028, U+2029) is `FG-ERR` and is not written. Migration from #15 (`446e8178`): a hash-linked line already stored with a whitespace-only `call_id` still loads. The loader verifies the chain over the exact bytes of that line, marks the line `legacy_blank_id`, and does not let that mark match or block a real id. A whitespace-only line that does not link still fails closed. A `call_id` that is not valid Unicode text is `FG-ERR`. If the ledger append fails before the handler runs, the result is `FRAG-LEDGER-WRITE` (status `refuse`) and the id stays refused in this process. If the handler already ran and the append fails, the result is status `ran_unrecorded` with code `FRAG-LEDGER-WRITE-AFTER-RUN`: the handler ran and its receipt wasn't recorded. Callers must not retry that call under a new id. The same `call_id` stays refused in this process, and no ledger row is written. Removing the file drops the ids. The `fraggate` command does not set a refusal log. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
 
 ## Ledger record
 
@@ -176,4 +176,4 @@ Append is mandatory on success and on refuse. Lines are split on LF only, same a
 6. Handler or dry-run.
 7. `Claim.validate` → `FG-HALLUC-FACT` / `FG-HALLUC-ARTIFACT`.
 8. ResultEnvelope.
-9. Ledger.append (always).
+9. Ledger.append (attempted on every call). When the handler already ran and the append fails, the caller gets `ran_unrecorded` / `FRAG-LEDGER-WRITE-AFTER-RUN` and no row is written. Callers must not retry under a new id. When the handler did not run, a failed append is `FRAG-LEDGER-WRITE` with status `refuse`.

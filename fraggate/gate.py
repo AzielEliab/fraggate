@@ -14,11 +14,17 @@ A failed append is truncated back to the offset from before the write, and the
 id stays refused in this process. A final line with no trailing newline is an
 uncommitted tail and is dropped. A damaged line that already ends in a newline
 fails closed. In durable mode, call_id length and the file size are capped.
+
+A hash-linked whitespace-only call_id that an older writer already stored is
+loaded in place. The chain is checked over the exact bytes of that line. The
+line is marked legacy_blank_id and does not match or block a real id. New
+writes still refuse a blank call_id.
 """
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 from contextlib import contextmanager
@@ -46,6 +52,9 @@ from fraggate.errors import FragGateError, FragRefuse
 REFUSAL_CALL_ID_MAX = 128
 # Byte cap for the optional refusal log. A new refusal past this cap is not written.
 REFUSAL_LOG_MAX_BYTES = 1_048_576
+# Mark for a hash-linked whitespace-only call_id already stored by an older writer.
+# Not an id. Never inserted into the refused set, so it cannot match a real id.
+LEGACY_BLANK_ID = "legacy_blank_id"
 
 
 @dataclass
@@ -81,10 +90,15 @@ class DecisionGate:
     ``hash``, ``ts``). The refusal log is hash-linked within the file, not
     externally anchored. Committed lines stay put. A failed append is removed,
     and the id stays in memory. A trailing partial line is not a committed id.
+
+    ``legacy_marks`` records each loaded whitespace-only line as
+    ``legacy_blank_id``. Those lines stay on the hash chain and are not refused
+    ids.
     """
 
     def __init__(self, refusal_path: str | Path | None = None) -> None:
         self._refused_call_ids: set[str] = set()
+        self.legacy_marks: tuple[str, ...] = ()
         self.refusal_path: Path | None = Path(refusal_path) if refusal_path else None
 
     def block_call_id(self, call_id: str) -> None:
@@ -101,7 +115,8 @@ class DecisionGate:
         self.refusal_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with self._exclusive() as fd:
-                loaded, tip = _load_refusal_state(fd)
+                loaded, tip, marks = _load_refusal_state(fd)
+                self.legacy_marks = marks
                 self._refused_call_ids.update(loaded)
                 return self._evaluate_body(call, spec, fd=fd, tip=tip)
         except OSError as exc:
@@ -267,8 +282,10 @@ def _already_refused(call: CallEnvelope) -> FragRefuse:
 def call_id_is_blank(call_id: object) -> bool:
     """True when ``call_id`` is missing or only Unicode whitespace.
 
-    Writer and loader both use this. ``str.strip`` treats space, U+000B,
-    U+0085, U+2028, and U+2029 as blank, so those ids are never stored.
+    New writes use this and refuse the id, so a blank id is not stored.
+    ``str.strip`` treats space, U+000B, U+0085, U+2028, and U+2029 as blank.
+    A hash-linked line that already contains one is loaded as
+    ``legacy_blank_id`` and is not added to the refused set.
     """
     return not isinstance(call_id, str) or call_id.strip() == ""
 
@@ -316,14 +333,14 @@ def _committed_prefix(raw: bytes) -> bytes:
     return raw[: newline + 1]
 
 
-def _load_refusal_state(fd: int) -> tuple[set[str], str]:
+def _load_refusal_state(fd: int) -> tuple[set[str], str, tuple[str, ...]]:
     raw = _read_fd_bytes(fd)
     committed = _committed_prefix(raw)
-    ids, tip = _parse_refusal_text(_decode_committed(committed))
+    ids, tip, marks = _parse_refusal_text(_decode_committed(committed))
     if len(committed) != len(raw):
         os.ftruncate(fd, len(committed))
         os.fsync(fd)
-    return ids, tip
+    return ids, tip, marks
 
 
 def _decode_committed(committed: bytes) -> str:
@@ -337,8 +354,59 @@ def _decode_committed(committed: bytes) -> str:
         ) from exc
 
 
-def _parse_refusal_text(text: str) -> tuple[set[str], str]:
+def _link_error(lineno: int) -> FragGateError:
+    return FragGateError(
+        FG_ERR,
+        f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
+        hold=REFUSAL_LOG_HOLD,
+    )
+
+
+def _missing_id_error(lineno: int) -> FragGateError:
+    return FragGateError(
+        FG_ERR,
+        f"refusal log line {lineno} has no call_id; refusing to treat the log as empty",
+        hold=REFUSAL_LOG_HOLD,
+    )
+
+
+def _exact_body_digest(line: str, digest: str) -> str | None:
+    """SHA-256 of this record's exact UTF-8 bytes with the hash field removed.
+
+    The refusal log is hash-linked. The writer hashes those body bytes, then
+    writes them back with the hash field inserted. Padding outside the JSON
+    record is not part of this byte string. ``call_id`` is not rewritten first.
+    """
+    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        return None
+    raw = line.encode("utf-8")
+    # A middle hash field is preceded by a comma. That same text also matches
+    # the "hash":"... ", shape, so the comma form is removed first.
+    mid = f',"hash":"{digest}"'.encode("ascii")
+    if raw.count(mid) == 1:
+        body = raw.replace(mid, b"", 1)
+    elif raw.startswith(b'{"hash":"' + digest.encode("ascii") + b'",'):
+        body = raw.replace(f'"hash":"{digest}",'.encode("ascii"), b"", 1)
+    else:
+        return None
+    return hashlib.sha256(body).hexdigest()
+
+
+def _legacy_blank_links(line: str, data: dict[str, Any], prev: str) -> bool:
+    """True when a whitespace-only call_id still sits on the hash chain.
+
+    The check uses the line's exact bytes. It does not rewrite ``call_id``.
+    """
+    link = data.get("prev_hash")
+    digest = data.get("hash")
+    if link != prev or not isinstance(digest, str):
+        return False
+    return _exact_body_digest(line, digest) == digest
+
+
+def _parse_refusal_text(text: str) -> tuple[set[str], str, tuple[str, ...]]:
     found: set[str] = set()
+    marks: list[str] = []
     prev = GENESIS_PREV_HASH
     # Split on LF only. U+2028, U+2029, and U+0085 are legal inside a call_id
     # and must not start a new record.
@@ -361,30 +429,28 @@ def _parse_refusal_text(text: str) -> tuple[set[str], str]:
                 hold=REFUSAL_LOG_HOLD,
             )
         call_id = data.get("call_id")
+        # A hash-linked whitespace id from an older writer stays on the chain.
+        # It is marked and is not a refused id, so it cannot block a real one.
+        if isinstance(call_id, str) and call_id_is_blank(call_id):
+            if _legacy_blank_links(line, data, prev):
+                marks.append(LEGACY_BLANK_ID)
+                prev = str(data["hash"])
+                continue
+            if "hash" in data or "prev_hash" in data:
+                raise _link_error(lineno)
+            raise _missing_id_error(lineno)
         if call_id_is_blank(call_id):
-            raise FragGateError(
-                FG_ERR,
-                f"refusal log line {lineno} has no call_id; refusing to treat the log as empty",
-                hold=REFUSAL_LOG_HOLD,
-            )
+            raise _missing_id_error(lineno)
         link = data.get("prev_hash")
         digest = data.get("hash")
         if link != prev or not isinstance(digest, str):
-            raise FragGateError(
-                FG_ERR,
-                f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
-                hold=REFUSAL_LOG_HOLD,
-            )
+            raise _link_error(lineno)
         body = {key: value for key, value in data.items() if key != "hash"}
         if sha256_hex(body) != digest:
-            raise FragGateError(
-                FG_ERR,
-                f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
-                hold=REFUSAL_LOG_HOLD,
-            )
+            raise _link_error(lineno)
         found.add(call_id)
         prev = digest
-    return found, prev
+    return found, prev, tuple(marks)
 
 
 def _flock(fd: int, *, exclusive: bool) -> None:
