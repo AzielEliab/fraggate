@@ -137,6 +137,8 @@ When `refusal_path` is set, each refusal appends one line of canonical JSON:
 
 The refusal log is hash-linked within the file, not externally anchored.
 
+Records are split on LF only. U+2028, U+2029, and U+0085 inside a `call_id` stay in that record.
+
 Committed lines stay as written. Writers take a POSIX file lock for the whole read-and-append. If an append fails, the file is truncated back to the pre-append offset and synced under that same lock, and the id stays refused for the rest of that process. A final line with no trailing newline is an uncommitted tail: it is dropped, and earlier ids are kept. A damaged line that already ends with a newline fails closed (`FG-ERR`) so the log is not treated as empty. In durable mode, `call_id` over 128 characters is `FG-ERR` and is not stored. Memory-only mode does not apply that cap. The file cap is 1048576 bytes; a new refusal that would pass the cap is `FG-ERR` and is not written. A `call_id` that is not valid Unicode text is `FG-ERR`. Removing the file drops the ids. The `fraggate` command does not set a refusal log. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
 
 ## Ledger record
@@ -157,10 +159,11 @@ Local JSONL, previous-hash chained. TemporalLock-shaped, not a product fork.
 | `tool` | string | |
 | `status` | string | `ok` or `refuse` |
 | `error_code` | string \| null | |
+| `error_message` | string | Present on a refusal. Omitted on success, and on records written before this field. A refusal-log failure says `refusal log`; a wrong session does not, and does not permanently refuse the id |
 | `registry_digest` | string | Digest at append time |
 | `payload_digest` | string | Canonical hash of the ResultEnvelope |
 
-Append is mandatory on success and on refuse.
+Append is mandatory on success and on refuse. Lines are split on LF only, same as the refusal log, so U+2028, U+2029, and U+0085 inside a field do not break the next load.
 
 ## Pipeline order
 

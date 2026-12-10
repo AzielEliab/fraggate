@@ -218,6 +218,7 @@ class FragGate:
             error_code=envelope_out.error_code,
             registry_digest=digest,
             payload=envelope_out.to_dict(),
+            error_message=envelope_out.error_message,
         )
         envelope_out.ledger_hash = record.hash
         envelope_out.registry_digest = digest
@@ -288,23 +289,30 @@ class FragGate:
         return result, claims, artifacts, grounding
 
     def _ledger_blocks_call(self, call_id: str) -> bool:
-        """Durable mode: a prior refuse receipt keeps the id refused in this process.
+        """Durable mode: a refusal-class receipt keeps the id refused.
 
-        Covers a gate refuse and a refusal-log failure (FG-ERR) whose line never
-        landed. Memory-only mode does not consult the ledger for this rule.
+        FG-GATE always holds. FG-ERR holds only when the message is a refusal-log
+        failure (the append never landed). Other FG-ERR receipts, such as a
+        wrong session, do not. Memory-only mode does not consult the ledger.
         """
         if self.refusal_path is None:
             return False
         for rec in self.ledger.records():
             if rec.call_id != call_id or rec.status != STATUS_REFUSE:
                 continue
-            if rec.error_code in (FG_GATE, FG_ERR):
+            if rec.error_code == FG_GATE:
+                return True
+            if rec.error_code == FG_ERR and _refusal_log_failure(rec.error_message):
                 return True
         return False
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise FragGateError(FG_ERR, "kernel session is closed")
+
+
+def _refusal_log_failure(message: str | None) -> bool:
+    return "refusal log" in (message or "")
 
 
 def _peek_tool(envelope: Any) -> str:

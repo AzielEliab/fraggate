@@ -539,3 +539,168 @@ def test_lone_surrogate_call_id_is_refused(tmp_path: Path) -> None:
         assert again.error_code == FG_ERR
     finally:
         kernel.close()
+
+
+@pytest.mark.parametrize("mark", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_line_separator_stays_inside_one_record(tmp_path: Path, mark: str) -> None:
+    """U+2028, U+2029, and U+0085 in a call_id must not break the log or the ledger."""
+    call_id = f"x{mark}y"
+    log = tmp_path / f"sep-{ord(mark):04x}.jsonl"
+    ledger = tmp_path / f"sep-ledger-{ord(mark):04x}.jsonl"
+    first = FragGate(
+        session_id=f"sep-a-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+        refused = first.call(
+            first.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="",
+                call_id=call_id,
+            )
+        )
+        assert refused.status == "refuse"
+        assert refused.error_code == FG_GATE
+    finally:
+        first.close()
+
+    second = FragGate(
+        session_id=f"sep-b-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+        second.ledger.verify()
+        assert any(rec.call_id == call_id for rec in second.ledger.records())
+        other = second.call(second.envelope("runtime.ping", intent=_INTENT, call_id="plain-id"))
+        assert other.status == "ok"
+        held = second.call(
+            second.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="Aziel Eliab",
+                call_id=call_id,
+            )
+        )
+        assert held.status == "refuse"
+        assert held.error_code == FG_GATE
+    finally:
+        second.close()
+
+
+def test_wrong_session_is_not_a_permanent_refusal(tmp_path: Path) -> None:
+    """An FG-ERR for the wrong session does not block a corrected retry of that id."""
+    call_id = "session-retry"
+    log = tmp_path / "session.jsonl"
+    ledger = tmp_path / "session-ledger.jsonl"
+    session = f"sess-{uuid.uuid4()}"
+    kernel = FragGate(
+        session_id=session,
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+        wrong = kernel.call(
+            CallEnvelope(
+                tool="runtime.ping",
+                intent=_INTENT,
+                operator="Aziel Eliab",
+                session_id="other-session",
+                call_id=call_id,
+            )
+        )
+        assert wrong.status == "refuse"
+        assert wrong.error_code == FG_ERR
+        assert "session" in (wrong.error_message or "")
+    finally:
+        kernel.close()
+
+    corrected = FragGate(
+        session_id=session,
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+        ok = corrected.call(corrected.envelope("runtime.ping", intent=_INTENT, call_id=call_id))
+        assert ok.status == "ok"
+    finally:
+        corrected.close()
+
+
+def test_memory_mode_does_not_read_ledger_refusals(tmp_path: Path) -> None:
+    """A memory-only kernel does not inherit durable refuse receipts from a shared ledger."""
+    call_id = "ledger-only"
+    ledger = tmp_path / "shared-ledger.jsonl"
+    log = tmp_path / "shared-log.jsonl"
+    durable = _kernel(tmp_path, "durable-src", refusal_path=log)
+    # Point this kernel at the shared ledger by reconstructing; _kernel uses its own ledger name.
+    durable.close()
+    durable = FragGate(
+        session_id=f"src-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+        refused = _refuse_then_retry(durable, call_id, operator="")
+        assert refused.error_code == FG_GATE
+    finally:
+        durable.close()
+
+    memory = FragGate(
+        session_id=f"mem-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=None,
+    )
+    try:
+        ok = memory.call(memory.envelope("runtime.ping", intent=_INTENT, call_id=call_id))
+        assert ok.status == "ok"
+    finally:
+        memory.close()
+
+
+def test_rollback_failure_names_the_partial_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the rollback itself fails, the error says the partial line could not be removed."""
+    log = tmp_path / "rollback.jsonl"
+
+    def fail_write(fd: int, data: bytes) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def fail_truncate(fd: int, length: int) -> None:
+        raise OSError(errno.EIO, "truncate failed")
+
+    monkeypatch.setattr("fraggate.gate.os.write", fail_write)
+    monkeypatch.setattr("fraggate.gate.os.ftruncate", fail_truncate)
+    gate = DecisionGate(refusal_path=log)
+    with pytest.raises(FragGateError) as exc:
+        gate.evaluate(_call("roll-id", intent=""), _PING)
+    assert exc.value.code == FG_ERR
+    assert "partial line could not be removed" in exc.value.message
+
+
+def test_broken_prev_hash_link_fails_closed(tmp_path: Path) -> None:
+    """A line whose hash matches its own body but not the previous line is refused."""
+    log = tmp_path / "unlink.jsonl"
+    first = _committed_line("kept-id")
+    broken_body = {
+        "call_id": "other-id",
+        "prev_hash": "f" * 64,
+        "ts": "2026-01-01T00:00:00Z",
+    }
+    broken_body["hash"] = sha256_hex(broken_body)
+    broken = (canonical_dumps(broken_body) + "\n").encode("utf-8")
+    original = first + broken
+    log.write_bytes(original)
+    gate = DecisionGate(refusal_path=log)
+    with pytest.raises(FragGateError) as exc:
+        gate.evaluate(_call("fresh-id", intent=_INTENT), _PING)
+    assert exc.value.code == FG_ERR
+    assert "does not link" in exc.value.message
+    assert log.read_bytes() == original

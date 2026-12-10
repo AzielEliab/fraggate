@@ -326,8 +326,11 @@ def _decode_committed(committed: bytes) -> str:
 def _parse_refusal_text(text: str) -> tuple[set[str], str]:
     found: set[str] = set()
     prev = GENESIS_PREV_HASH
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
+    # Split on LF only. U+2028, U+2029, and U+0085 are legal inside a call_id
+    # and must not start a new record.
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        line = line.strip(" \t\r")
+        if not line:
             continue
         try:
             data = json.loads(line)
