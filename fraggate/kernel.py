@@ -20,8 +20,11 @@ from fraggate.constants import (
     FG_FRAG_ORPHAN,
     FG_GATE,
     FG_HALLUC_FACT,
+    FRAG_LEDGER_WRITE,
+    GATE_HOLD,
     MAGIC,
     PAPER,
+    REFUSAL_LOG_HOLD,
     STATUS_OK,
     STATUS_REFUSE,
     VERSION,
@@ -136,6 +139,7 @@ class FragGate:
         self._ensure_open()
         call: CallEnvelope | None = None
         digest = self.registry.digest()
+        hold: str | None = None
         try:
             call = CallEnvelope.from_dict(envelope)
             reject_non_utf8_call_id(call)
@@ -189,6 +193,8 @@ class FragGate:
                 registry_digest=digest,
             )
         except FragRefuse as exc:
+            if exc.code == FG_GATE:
+                hold = GATE_HOLD
             envelope_out = ResultEnvelope.refuse(
                 call,
                 exc.code,
@@ -201,6 +207,8 @@ class FragGate:
                 call_id=getattr(call, "call_id", None) if call else _peek_call_id(envelope),
             )
         except Exception as exc:  # noqa: BLE001 — kernel must ledger every call
+            if getattr(exc, "hold", None) == REFUSAL_LOG_HOLD:
+                hold = REFUSAL_LOG_HOLD
             envelope_out = ResultEnvelope.refuse(
                 call,
                 FG_ERR,
@@ -210,16 +218,32 @@ class FragGate:
                 tool=_peek_tool(envelope) if call is None else call.tool,
             )
 
-        record = self.ledger.append(
-            call_id=envelope_out.call_id,
-            session_id=envelope_out.session_id or self.session_id,
-            tool=envelope_out.tool,
-            status=envelope_out.status,
-            error_code=envelope_out.error_code,
-            registry_digest=digest,
-            payload=envelope_out.to_dict(),
-            error_message=envelope_out.error_message,
-        )
+        try:
+            record = self.ledger.append(
+                call_id=envelope_out.call_id,
+                session_id=envelope_out.session_id or self.session_id,
+                tool=envelope_out.tool,
+                status=envelope_out.status,
+                error_code=envelope_out.error_code,
+                registry_digest=digest,
+                payload=envelope_out.to_dict(),
+                error_message=envelope_out.error_message,
+                hold=hold,
+            )
+        except OSError as exc:
+            refused_id = envelope_out.call_id or (call.call_id if call is not None else "")
+            if refused_id:
+                self.gate.block_call_id(refused_id)
+            return ResultEnvelope.refuse(
+                call,
+                FRAG_LEDGER_WRITE,
+                "ledger write failed; this call_id stays refused in this process",
+                details={"reason": getattr(exc, "strerror", None) or str(exc)},
+                registry_digest=digest,
+                session_id=self.session_id,
+                tool=envelope_out.tool,
+                call_id=refused_id or None,
+            )
         envelope_out.ledger_hash = record.hash
         envelope_out.registry_digest = digest
         if envelope_out.status == STATUS_OK:
@@ -291,18 +315,18 @@ class FragGate:
     def _ledger_blocks_call(self, call_id: str) -> bool:
         """Durable mode: a refusal-class receipt keeps the id refused.
 
-        FG-GATE always holds. FG-ERR holds only when the message is a refusal-log
-        failure (the append never landed). Other FG-ERR receipts, such as a
-        wrong session, do not. Memory-only mode does not consult the ledger.
+        FG-GATE always holds. FG-ERR holds only when ``hold`` is the refusal-log
+        marker. Other FG-ERR receipts, such as a wrong session, do not.
+        Memory-only mode does not consult the ledger.
         """
         if self.refusal_path is None:
             return False
         for rec in self.ledger.records():
             if rec.call_id != call_id or rec.status != STATUS_REFUSE:
                 continue
-            if rec.error_code == FG_GATE:
+            if rec.hold == GATE_HOLD or rec.error_code == FG_GATE:
                 return True
-            if rec.error_code == FG_ERR and _refusal_log_failure(rec.error_message):
+            if rec.error_code == FG_ERR and _refusal_log_failure(rec.hold):
                 return True
         return False
 
@@ -311,8 +335,9 @@ class FragGate:
             raise FragGateError(FG_ERR, "kernel session is closed")
 
 
-def _refusal_log_failure(message: str | None) -> bool:
-    return "refusal log" in (message or "")
+def _refusal_log_failure(hold: str | None) -> bool:
+    """True only for the structured refusal-log marker, not for message text."""
+    return hold == REFUSAL_LOG_HOLD
 
 
 def _peek_tool(envelope: Any) -> str:

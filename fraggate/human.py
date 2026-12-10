@@ -17,6 +17,7 @@ _NEXT = {
     "FG-GATE": "fraggate call --help",
     "FG-EXPORT": "fraggate call <tool> --allow-export",
     "FG-ERR": "fraggate --help",
+    "FRAG-LEDGER-WRITE": "fraggate --help",
 }
 
 _FRIENDLY = {

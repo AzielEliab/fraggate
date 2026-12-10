@@ -36,6 +36,7 @@ from fraggate.constants import (
     GATE_NAMES,
     GENESIS_PREV_HASH,
     PASS,
+    REFUSAL_LOG_HOLD,
     REVISE,
 )
 from fraggate.envelopes import CallEnvelope, ToolSpec, utc_now
@@ -92,6 +93,8 @@ class DecisionGate:
 
     def evaluate(self, call: CallEnvelope, spec: ToolSpec) -> GateReport:
         reject_non_utf8_call_id(call)
+        if call_id_is_blank(call.call_id):
+            raise FragRefuse(FG_ERR, "call_id is empty")
         if self.refusal_path is None:
             return self._evaluate_body(call, spec, fd=None, tip=None)
         _reject_oversize_call_id(call)
@@ -105,6 +108,7 @@ class DecisionGate:
             raise FragGateError(
                 FG_ERR,
                 f"refusal log could not be read or appended ({exc.strerror or exc})",
+                hold=REFUSAL_LOG_HOLD,
             ) from exc
 
     def _evaluate_body(
@@ -156,7 +160,7 @@ class DecisionGate:
     def _exclusive(self) -> Iterator[int]:
         path = self.refusal_path
         if path is None:
-            raise FragGateError(FG_ERR, "refusal log path is not set")
+            raise FragGateError(FG_ERR, "refusal log path is not set", hold=REFUSAL_LOG_HOLD)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             _flock(fd, exclusive=True)
@@ -260,6 +264,15 @@ def _already_refused(call: CallEnvelope) -> FragRefuse:
     )
 
 
+def call_id_is_blank(call_id: object) -> bool:
+    """True when ``call_id`` is missing or only Unicode whitespace.
+
+    Writer and loader both use this. ``str.strip`` treats space, U+000B,
+    U+0085, U+2028, and U+2029 as blank, so those ids are never stored.
+    """
+    return not isinstance(call_id, str) or call_id.strip() == ""
+
+
 def reject_non_utf8_call_id(call: CallEnvelope) -> None:
     """Lone surrogates cannot be stored as UTF-8. Refuse before any encode."""
     try:
@@ -320,6 +333,7 @@ def _decode_committed(committed: bytes) -> str:
         raise FragGateError(
             FG_ERR,
             "refusal log has an unreadable committed line; refusing to treat the log as empty",
+            hold=REFUSAL_LOG_HOLD,
         ) from exc
 
 
@@ -338,17 +352,20 @@ def _parse_refusal_text(text: str) -> tuple[set[str], str]:
             raise FragGateError(
                 FG_ERR,
                 f"refusal log line {lineno} is unreadable; refusing to treat the log as empty",
+                hold=REFUSAL_LOG_HOLD,
             ) from exc
         if not isinstance(data, dict):
             raise FragGateError(
                 FG_ERR,
                 f"refusal log line {lineno} is unreadable; refusing to treat the log as empty",
+                hold=REFUSAL_LOG_HOLD,
             )
         call_id = data.get("call_id")
-        if not isinstance(call_id, str) or not call_id.strip():
+        if call_id_is_blank(call_id):
             raise FragGateError(
                 FG_ERR,
                 f"refusal log line {lineno} has no call_id; refusing to treat the log as empty",
+                hold=REFUSAL_LOG_HOLD,
             )
         link = data.get("prev_hash")
         digest = data.get("hash")
@@ -356,12 +373,14 @@ def _parse_refusal_text(text: str) -> tuple[set[str], str]:
             raise FragGateError(
                 FG_ERR,
                 f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
+                hold=REFUSAL_LOG_HOLD,
             )
         body = {key: value for key, value in data.items() if key != "hash"}
         if sha256_hex(body) != digest:
             raise FragGateError(
                 FG_ERR,
                 f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
+                hold=REFUSAL_LOG_HOLD,
             )
         found.add(call_id)
         prev = digest
@@ -375,6 +394,7 @@ def _flock(fd: int, *, exclusive: bool) -> None:
         raise FragGateError(
             FG_ERR,
             "refusal log needs a POSIX file lock; standalone memory mode does not",
+            hold=REFUSAL_LOG_HOLD,
         ) from exc
     fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_UN)
 
@@ -392,6 +412,8 @@ def _refusal_payload(call_id: str, prev_hash: str, ts: str) -> bytes:
 
 
 def _append_refusal_line(fd: int, call_id: str, path: Path, prev_hash: str) -> None:
+    if call_id_is_blank(call_id):
+        raise FragRefuse(FG_ERR, "call_id is empty")
     payload = _refusal_payload(call_id, prev_hash, utc_now())
     start = os.lseek(fd, 0, os.SEEK_END)
     if start >= REFUSAL_LOG_MAX_BYTES or start + len(payload) > REFUSAL_LOG_MAX_BYTES:
@@ -401,6 +423,7 @@ def _append_refusal_line(fd: int, call_id: str, path: Path, prev_hash: str) -> N
                 f"refusal log is at its {REFUSAL_LOG_MAX_BYTES}-byte cap; "
                 "this refusal was not appended"
             ),
+            hold=REFUSAL_LOG_HOLD,
         )
     try:
         view = payload
@@ -417,6 +440,7 @@ def _append_refusal_line(fd: int, call_id: str, path: Path, prev_hash: str) -> N
             raise FragGateError(
                 FG_ERR,
                 "refusal log append failed and the partial line could not be removed",
+                hold=REFUSAL_LOG_HOLD,
             ) from rollback_exc
         raise
     _fsync_dir(path.parent)
