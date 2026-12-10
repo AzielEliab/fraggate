@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from fraggate import FragGate, FragGateError, FragRefuse
+from fraggate import FragGate, FragGateError, FragRefuse, ToolSpec
 from fraggate.builtins import builtin_specs
 from fraggate.canon import canonical_dumps, sha256_hex, sha256_text
 from fraggate.constants import (
@@ -984,3 +984,232 @@ def test_both_appends_fail_is_coded(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert retry.error_code == FG_GATE
     finally:
         kernel.close()
+
+
+def _echo_spec() -> ToolSpec:
+    return ToolSpec(
+        name="echo.say",
+        version="0.1.0",
+        description="Echo text",
+        input_schema={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    )
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_ok_call_stays_refused_when_ledger_append_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, durable: bool
+) -> None:
+    """An ok call whose ledger append fails stays FG-GATE, and the handler runs once."""
+    calls = {"n": 0}
+
+    def handler(name: str, args: dict, call: CallEnvelope) -> dict:
+        calls["n"] += 1
+        return {"echo": args["text"]}
+
+    call_id = "ok-ledger-hold"
+    kernel = FragGate(
+        session_id=f"ok-hold-{durable}-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=tmp_path / "ok-ledger.jsonl",
+        refusal_path=tmp_path / "ok-log.jsonl" if durable else None,
+    )
+    kernel.bind_adapter("echo", [_echo_spec()], handler)
+    try:
+
+        def fail_append(self, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(Ledger, "append", fail_append)
+        failed = kernel.call(
+            kernel.envelope(
+                "echo.say",
+                intent="Say the text back now.",
+                args={"text": "hi"},
+                call_id=call_id,
+            )
+        )
+        assert failed.status == "refuse"
+        assert failed.error_code == FRAG_LEDGER_WRITE
+        assert calls["n"] == 1
+        monkeypatch.undo()
+        retry = kernel.call(
+            kernel.envelope(
+                "echo.say",
+                intent="Say the text back now.",
+                args={"text": "hi"},
+                call_id=call_id,
+            )
+        )
+        assert retry.status == "refuse"
+        assert retry.error_code == FG_GATE
+        assert calls["n"] == 1
+    finally:
+        kernel.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_wrong_session_stays_refused_when_ledger_append_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, durable: bool
+) -> None:
+    """A wrong-session refusal whose ledger append fails stays FG-GATE on retry."""
+    calls = {"n": 0}
+
+    def handler(name: str, args: dict, call: CallEnvelope) -> dict:
+        calls["n"] += 1
+        return {"echo": args["text"]}
+
+    call_id = "session-ledger-hold"
+    kernel = FragGate(
+        session_id=f"sess-hold-{durable}-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=tmp_path / "sess-ledger.jsonl",
+        refusal_path=tmp_path / "sess-log.jsonl" if durable else None,
+    )
+    kernel.bind_adapter("echo", [_echo_spec()], handler)
+    try:
+
+        def fail_append(self, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(Ledger, "append", fail_append)
+        failed = kernel.call(
+            CallEnvelope(
+                tool="echo.say",
+                intent="Say the text back now.",
+                operator="Aziel Eliab",
+                session_id="other-session",
+                args={"text": "hi"},
+                call_id=call_id,
+            )
+        )
+        assert failed.status == "refuse"
+        assert failed.error_code == FRAG_LEDGER_WRITE
+        assert calls["n"] == 0
+        monkeypatch.undo()
+        retry = kernel.call(
+            kernel.envelope(
+                "echo.say",
+                intent="Say the text back now.",
+                args={"text": "hi"},
+                call_id=call_id,
+            )
+        )
+        assert retry.status == "refuse"
+        assert retry.error_code == FG_GATE
+        assert calls["n"] == 0
+    finally:
+        kernel.close()
+
+
+@pytest.mark.parametrize("bad", ["é\ud800", "\ud800\u2028"])
+@pytest.mark.parametrize("durable", [False, True])
+def test_mixed_surrogate_call_id_is_ledgered(tmp_path: Path, bad: str, durable: bool) -> None:
+    """A lone surrogate beside other characters is FG-ERR and still one verifiable record."""
+    ledger_path = tmp_path / "mixed-ledger.jsonl"
+    kernel = FragGate(
+        session_id=f"mixed-{durable}-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger_path,
+        refusal_path=tmp_path / "mixed-log.jsonl" if durable else None,
+    )
+    try:
+        out = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT, call_id=bad))
+        assert out.status == "refuse"
+        assert out.error_code == FG_ERR
+        assert len(kernel.ledger) == 1
+        kernel.ledger.verify()
+    finally:
+        kernel.close()
+
+    reopened = FragGate(
+        session_id=f"mixed-re-{durable}-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger_path,
+        refusal_path=None,
+    )
+    try:
+        reopened.ledger.verify()
+        assert len(reopened.ledger) == 1
+    finally:
+        reopened.close()
+
+
+def test_hash_linked_blank_call_id_fails_closed(tmp_path: Path) -> None:
+    """A hash-linked whitespace call_id is refused by the shared blank check."""
+    log = tmp_path / "linked-blank.jsonl"
+    body = {"call_id": " ", "prev_hash": GENESIS_PREV_HASH, "ts": "2026-01-01T00:00:00Z"}
+    body["hash"] = sha256_hex(body)
+    log.write_bytes((canonical_dumps(body) + "\n").encode("utf-8"))
+    gate = DecisionGate(refusal_path=log)
+    with pytest.raises(FragGateError) as exc:
+        gate.evaluate(_call("later-id", intent=_INTENT), _PING)
+    assert exc.value.code == FG_ERR
+    assert "no call_id" in exc.value.message
+    assert log.read_bytes().endswith(b"\n")
+
+
+def test_ledger_keeps_text_at_the_field_cap(tmp_path: Path) -> None:
+    """A value of exactly LEDGER_FIELD_MAX characters is stored unchanged."""
+    text = "a" * LEDGER_FIELD_MAX
+    path = tmp_path / "cap.jsonl"
+    ledger = Ledger(path)
+    ledger.append(
+        call_id=text,
+        session_id="s",
+        tool="runtime.ping",
+        status="ok",
+        error_code=None,
+        registry_digest="d",
+        payload={"note": "small"},
+        error_message=text,
+    )
+    rec = ledger.records()[-1]
+    assert rec.call_id == text
+    assert rec.error_message == text
+    assert "sha256:" not in rec.call_id
+    ledger.verify()
+
+
+def test_ledger_append_rolls_back_when_fsync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed fsync truncates the ledger back to the pre-append offset."""
+    path = tmp_path / "fsync.jsonl"
+    ledger = Ledger(path)
+    ledger.append(
+        call_id="first",
+        session_id="s",
+        tool="runtime.ping",
+        status="ok",
+        error_code=None,
+        registry_digest="d",
+        payload={"note": "one"},
+    )
+    before = path.read_bytes()
+    real_fsync = os.fsync
+
+    def fail_once(fd: int) -> None:
+        raise OSError(errno.EIO, "fsync failed")
+
+    monkeypatch.setattr("fraggate.ledger.os.fsync", fail_once)
+    with pytest.raises(OSError):
+        ledger.append(
+            call_id="second",
+            session_id="s",
+            tool="runtime.ping",
+            status="ok",
+            error_code=None,
+            registry_digest="d",
+            payload={"note": "two"},
+        )
+    assert path.read_bytes() == before
+    monkeypatch.setattr("fraggate.ledger.os.fsync", real_fsync)
+    reloaded = Ledger(path)
+    reloaded.verify()
+    assert len(reloaded) == 1
+    assert reloaded.records()[-1].call_id == "first"
