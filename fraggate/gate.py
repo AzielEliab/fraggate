@@ -6,13 +6,19 @@ Destructive requires intent + the destructive flag. Export is FG-EXPORT, not a s
 
 Standalone mode (no refusal_path) keeps refused call ids only in this process's
 memory. A restart or a second DecisionGate does not inherit them. Pass
-refusal_path to append those ids to a JSONL file. That file is the continuity
-a restarted gate and any other gate on the same path still honor. It is not a
-second ledger: the hash-chained ledger remains the record of each call.
+refusal_path to append those ids to a JSONL file so a later process can keep
+the no-retry rule. Each refuse is still a hash-linked ledger receipt. This
+file is only the call-id set, not that receipt.
+
+A failed append is truncated back to the offset from before the write. A final
+line with no trailing newline is an uncommitted tail and is dropped. A damaged
+line that already ends in a newline fails closed. call_id length and the file
+size are capped so one caller cannot leave a line the next reader cannot parse.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from contextlib import contextmanager
@@ -33,6 +39,11 @@ from fraggate.constants import (
 )
 from fraggate.envelopes import CallEnvelope, ToolSpec, utc_now
 from fraggate.errors import FragGateError, FragRefuse
+
+# UUID text is 36 characters. Longer ids are refused before they are stored.
+REFUSAL_CALL_ID_MAX = 128
+# Byte cap for the optional refusal log. A new refusal past this cap is not written.
+REFUSAL_LOG_MAX_BYTES = 1_048_576
 
 
 @dataclass
@@ -64,9 +75,8 @@ class DecisionGate:
 
     ``refusal_path`` is optional. Omit it and refused call ids live only in
     this object's memory: standalone mode. Set it and each refusal is appended
-    as one canonical JSON line (``call_id``, ``ts``). Lines are not rewritten
-    or removed. A damaged line fails the evaluation closed so the file is not
-    treated as an empty log.
+    as one canonical JSON line (``call_id``, ``ts``). Committed lines stay put.
+    A failed append is removed. A trailing partial line is not a committed id.
     """
 
     def __init__(self, refusal_path: str | Path | None = None) -> None:
@@ -74,12 +84,13 @@ class DecisionGate:
         self.refusal_path: Path | None = Path(refusal_path) if refusal_path else None
 
     def evaluate(self, call: CallEnvelope, spec: ToolSpec) -> GateReport:
+        _reject_oversize_call_id(call)
         if self.refusal_path is None:
             return self._evaluate_body(call, spec, fd=None)
         self.refusal_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with self._exclusive() as fd:
-                self._refused_call_ids.update(_parse_refusal_text(_read_fd(fd)))
+                self._refused_call_ids.update(_load_refusal_ids(fd))
                 return self._evaluate_body(call, spec, fd=fd)
         except OSError as exc:
             raise FragGateError(
@@ -123,16 +134,13 @@ class DecisionGate:
         return GateReport(lineage=lineage, final_state=PASS)
 
     def _remember_refusal(self, call_id: str, fd: int | None) -> None:
-        self._refused_call_ids.add(call_id)
-        if fd is None:
+        if fd is None or self.refusal_path is None:
+            self._refused_call_ids.add(call_id)
             return
-        on_disk = _parse_refusal_text(_read_fd(fd))
-        self._refused_call_ids.update(on_disk)
-        if call_id in on_disk:
-            return
-        if self.refusal_path is None:
+        if call_id in self._refused_call_ids:
             return
         _append_refusal_line(fd, call_id, self.refusal_path)
+        self._refused_call_ids.add(call_id)
 
     @contextmanager
     def _exclusive(self) -> Iterator[int]:
@@ -242,7 +250,18 @@ def _already_refused(call: CallEnvelope) -> FragRefuse:
     )
 
 
-def _read_fd(fd: int) -> str:
+def _reject_oversize_call_id(call: CallEnvelope) -> None:
+    length = len(call.call_id)
+    if length <= REFUSAL_CALL_ID_MAX:
+        return
+    raise FragRefuse(
+        FG_ERR,
+        f"call_id length {length} exceeds the cap of {REFUSAL_CALL_ID_MAX}",
+        {"cap": REFUSAL_CALL_ID_MAX, "call_id_length": length},
+    )
+
+
+def _read_fd_bytes(fd: int) -> bytes:
     os.lseek(fd, 0, os.SEEK_SET)
     chunks: list[bytes] = []
     while True:
@@ -250,7 +269,37 @@ def _read_fd(fd: int) -> str:
         if not block:
             break
         chunks.append(block)
-    return b"".join(chunks).decode("utf-8")
+    return b"".join(chunks)
+
+
+def _committed_prefix(raw: bytes) -> bytes:
+    """Bytes up to the last full line. A tail with no newline is uncommitted."""
+    if not raw or raw.endswith(b"\n"):
+        return raw
+    newline = raw.rfind(b"\n")
+    if newline < 0:
+        return b""
+    return raw[: newline + 1]
+
+
+def _load_refusal_ids(fd: int) -> set[str]:
+    raw = _read_fd_bytes(fd)
+    committed = _committed_prefix(raw)
+    ids = _parse_refusal_text(_decode_committed(committed))
+    if len(committed) != len(raw):
+        os.ftruncate(fd, len(committed))
+        os.fsync(fd)
+    return ids
+
+
+def _decode_committed(committed: bytes) -> str:
+    try:
+        return committed.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FragGateError(
+            FG_ERR,
+            "refusal log has an unreadable committed line; refusing to treat the log as empty",
+        ) from exc
 
 
 def _parse_refusal_text(text: str) -> set[str]:
@@ -293,15 +342,39 @@ def _flock(fd: int, *, exclusive: bool) -> None:
 
 def _append_refusal_line(fd: int, call_id: str, path: Path) -> None:
     payload = (canonical_dumps({"call_id": call_id, "ts": utc_now()}) + "\n").encode("utf-8")
-    os.lseek(fd, 0, os.SEEK_END)
-    view = payload
-    while view:
-        written = os.write(fd, view)
-        if written <= 0:
-            raise FragGateError(FG_ERR, "refusal log append was short; call_id was not fully recorded")
-        view = view[written:]
-    os.fsync(fd)
+    start = os.lseek(fd, 0, os.SEEK_END)
+    if start >= REFUSAL_LOG_MAX_BYTES or start + len(payload) > REFUSAL_LOG_MAX_BYTES:
+        raise FragGateError(
+            FG_ERR,
+            (
+                f"refusal log is at its {REFUSAL_LOG_MAX_BYTES}-byte cap; "
+                "this refusal was not appended"
+            ),
+        )
+    try:
+        view = payload
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            view = view[written:]
+        os.fsync(fd)
+    except Exception:
+        try:
+            _rollback_append(fd, start)
+        except Exception as rollback_exc:
+            raise FragGateError(
+                FG_ERR,
+                "refusal log append failed and the partial line could not be removed",
+            ) from rollback_exc
+        raise
     _fsync_dir(path.parent)
+
+
+def _rollback_append(fd: int, offset: int) -> None:
+    """Drop a partial append. Caller already holds the refusal-log lock."""
+    os.ftruncate(fd, offset)
+    os.fsync(fd)
 
 
 def _fsync_dir(path: Path) -> None:

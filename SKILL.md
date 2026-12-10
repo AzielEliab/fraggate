@@ -132,7 +132,7 @@ Builtins only: `runtime.ping`, `registry.list`, `registry.verify`, `claim.check`
 | `FG-FRAG-ORPHAN` | Name/handler/digest disagree |
 | `FG-GATE` | DecisionGATE refuse; same `call_id` cannot retry friendlier in that kernel. Standalone mode keeps the id in memory unless `refusal_path` is set |
 | `FG-EXPORT` | Export without `allow_export` |
-| `FG-ERR` | Bad envelope or kernel fault |
+| `FG-ERR` | Bad envelope or kernel fault. Includes a `call_id` over 128 characters, or a refusal log that is at its byte cap. The refuse is still a hash-linked ledger receipt |
 | `FG-STUB` | Hosted door: stub op, not live |
 | `FG-UNKNOWN-OP` | Hosted door: name live, op missing or not allowlisted |
 

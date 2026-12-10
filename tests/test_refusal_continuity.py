@@ -6,6 +6,7 @@ An optional append-only refusal log is what a restart and a second instance hono
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -17,9 +18,10 @@ import pytest
 
 from fraggate import FragGate, FragGateError, FragRefuse
 from fraggate.builtins import builtin_specs
+from fraggate.canon import canonical_dumps
 from fraggate.constants import FG_ERR, FG_GATE
 from fraggate.envelopes import CallEnvelope
-from fraggate.gate import DecisionGate
+from fraggate.gate import REFUSAL_CALL_ID_MAX, DecisionGate
 
 _PING = next(spec for spec in builtin_specs() if spec.name == "runtime.ping")
 _INTENT = "Ping FragGate kernel for liveness."
@@ -248,3 +250,147 @@ finally:
     status, code = proc.stdout.splitlines()
     assert status == "refuse"
     assert code == FG_GATE
+
+
+def _call(call_id: str, *, intent: str, operator: str = "Aziel Eliab") -> CallEnvelope:
+    return CallEnvelope(
+        tool="runtime.ping",
+        intent=intent,
+        operator=operator,
+        session_id="cap",
+        call_id=call_id,
+    )
+
+
+def _committed_line(call_id: str) -> bytes:
+    return (canonical_dumps({"call_id": call_id, "ts": "2026-01-01T00:00:00Z"}) + "\n").encode("utf-8")
+
+
+def test_partial_append_is_rolled_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short write or ENOSPC must not leave a line that bricks later calls."""
+    log = tmp_path / "partial.jsonl"
+    kept = "kept-id"
+    kernel = _kernel(tmp_path, "partial-ledger", refusal_path=log)
+    try:
+        refused = _refuse_then_retry(kernel, kept, operator="")
+        assert refused.status == "refuse"
+        assert refused.error_code == FG_GATE
+        before = log.read_bytes()
+        assert before.endswith(b"\n")
+        real_write = os.write
+
+        def short_then_enospc(fd: int, data: bytes) -> int:
+            if data:
+                real_write(fd, data[:1])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr("fraggate.gate.os.write", short_then_enospc)
+        failed = _refuse_then_retry(kernel, "partial-victim", operator="")
+        assert failed.status == "refuse"
+        assert failed.error_code == FG_ERR
+        assert log.read_bytes() == before
+        assert b"partial-victim" not in log.read_bytes()
+        err = next(rec for rec in kernel.ledger.records() if rec.error_code == FG_ERR)
+        assert err.status == "refuse"
+        kernel.ledger.verify()
+
+        monkeypatch.undo()
+        ok = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT))
+        assert ok.status == "ok"
+        again = _refuse_then_retry(kernel, kept, operator="Aziel Eliab")
+        assert again.status == "refuse"
+        assert again.error_code == FG_GATE
+    finally:
+        kernel.close()
+
+
+def test_torn_tail_is_recovered(tmp_path: Path) -> None:
+    """A final line with no newline is uncommitted. Earlier ids stay refused."""
+    log = tmp_path / "torn.jsonl"
+    kept = "kept-id"
+    committed = _committed_line(kept)
+    log.write_bytes(committed + b'{"call_id":"torn-id"')
+    kernel = _kernel(tmp_path, "torn-ledger", refusal_path=log)
+    try:
+        retry = _refuse_then_retry(kernel, kept, operator="Aziel Eliab")
+        assert retry.status == "refuse"
+        assert retry.error_code == FG_GATE
+        assert log.read_bytes() == committed
+        fresh = kernel.call(
+            kernel.envelope("runtime.ping", intent=_INTENT, call_id="torn-id")
+        )
+        assert fresh.status == "ok"
+    finally:
+        kernel.close()
+
+
+def test_mid_file_damage_still_fails_closed(tmp_path: Path) -> None:
+    """Corruption before the final newline is not treated as a torn tail."""
+    log = tmp_path / "mid.jsonl"
+    original = (
+        _committed_line("kept-id")
+        + b"NOT-JSON\n"
+        + _committed_line("later-id")
+    )
+    log.write_bytes(original)
+    kernel = _kernel(tmp_path, "mid-ledger", refusal_path=log)
+    try:
+        out = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT, call_id="other-id"))
+        assert out.status == "refuse"
+        assert out.error_code == FG_ERR
+        assert "unreadable" in (out.error_message or "")
+        assert log.read_bytes() == original
+    finally:
+        kernel.close()
+
+
+def test_oversize_call_id_is_refused(tmp_path: Path) -> None:
+    """call_id past the cap is refused and is not stored in the refusal log."""
+    log = tmp_path / "oversize.jsonl"
+    huge = "a" * (REFUSAL_CALL_ID_MAX + 1)
+    kernel = _kernel(tmp_path, "oversize-ledger", refusal_path=log)
+    try:
+        out = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT, call_id=huge))
+        assert out.status == "refuse"
+        assert out.error_code == FG_ERR
+        assert "cap" in (out.error_message or "")
+        assert str(REFUSAL_CALL_ID_MAX) in (out.error_message or "")
+        assert not log.exists() or huge.encode("utf-8") not in log.read_bytes()
+        rec = kernel.ledger.records()[-1]
+        assert rec.status == "refuse"
+        assert rec.error_code == FG_ERR
+        kernel.ledger.verify()
+        ok = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT))
+        assert ok.status == "ok"
+    finally:
+        kernel.close()
+
+    with pytest.raises(FragRefuse) as direct:
+        DecisionGate().evaluate(_call(huge, intent=_INTENT), _PING)
+    assert direct.value.code == FG_ERR
+
+
+def test_refusal_log_at_cap_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A log already at its byte cap refuses a new append instead of growing."""
+    log = tmp_path / "capped.jsonl"
+    kernel = _kernel(tmp_path, "capped-ledger", refusal_path=log)
+    try:
+        first = _refuse_then_retry(kernel, "first-id", operator="")
+        assert first.error_code == FG_GATE
+        before = log.read_bytes()
+        monkeypatch.setattr("fraggate.gate.REFUSAL_LOG_MAX_BYTES", len(before))
+        blocked = _refuse_then_retry(kernel, "second-id", operator="")
+        assert blocked.status == "refuse"
+        assert blocked.error_code == FG_ERR
+        assert "not appended" in (blocked.error_message or "")
+        assert "cap" in (blocked.error_message or "")
+        assert log.read_bytes() == before
+        rec = next(row for row in kernel.ledger.records() if row.call_id == "second-id")
+        assert rec.status == "refuse"
+        assert rec.error_code == FG_ERR
+        kernel.ledger.verify()
+        ok = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT, call_id="still-ok"))
+        assert ok.status == "ok"
+        assert log.read_bytes() == before
+    finally:
+        kernel.close()

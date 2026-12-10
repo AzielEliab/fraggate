@@ -13,7 +13,7 @@ Only legal execution input. Rule 1.
 | `magic` | string | yes | Must be `FGT1` |
 | `version` | string | yes | `0.1.x` |
 | `paper` | string | no | `FG-WP-0.1` (emitted on `to_dict`) |
-| `call_id` | string | yes | UUID; reused after a gate refuse is still a refuse in that DecisionGATE instance. Standalone mode keeps the id in memory only. A `refusal_path` log keeps it across restart and other instances on that file |
+| `call_id` | string | yes | UUID; reused after a gate refuse is still a refuse in that DecisionGATE instance. Longer than 128 characters is `FG-ERR`. Standalone mode keeps the id in memory only. A `refusal_path` log keeps it across restart and other instances on that file |
 | `session_id` | string | yes | Must match the kernel session |
 | `operator` | string | yes | Blank → DecisionGATE `FG-GATE` (Responsibility) |
 | `intent` | string | yes | Blank → DecisionGATE `FG-GATE` (Definition) |
@@ -130,10 +130,12 @@ When `refusal_path` is set, each refusal appends one line of canonical JSON:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `call_id` | string | The refused id. No operator text, intent, or args |
+| `call_id` | string | The refused id, at most 128 characters. No operator text, intent, or args |
 | `ts` | string | UTC ISO-8601, `Z` |
 
-Lines are not rewritten or removed. Writers take a POSIX file lock so two processes do not interleave a line. A restarted gate and any other gate using that path refuse the id again, including a friendlier reading. An unreadable line fails closed (`FG-ERR` from the kernel) so the log is not treated as empty. The file is local continuity, not a second hash-chained ledger. Removing the file drops the ids. The call ledger is unchanged. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
+The refuse itself stays a hash-linked ledger receipt. This file is only the set of ids used for the no-retry rule.
+
+Committed lines stay as written. Writers take a POSIX file lock for the whole read-and-append. If an append fails, the file is truncated back to the pre-append offset and synced under that same lock. A final line with no trailing newline is an uncommitted tail: it is dropped, and earlier ids are kept. A damaged line that already ends with a newline fails closed (`FG-ERR`) so the log is not treated as empty. `call_id` over 128 characters is `FG-ERR` and is not stored. The file cap is 1048576 bytes; a new refusal that would pass the cap is `FG-ERR` and is not written. Removing the file drops the ids. The `fraggate` command does not set a refusal log. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
 
 ## Ledger record
 
