@@ -23,6 +23,7 @@ from fraggate.constants import (
     FG_ERR,
     FG_GATE,
     FRAG_LEDGER_WRITE,
+    FRAG_LEDGER_WRITE_AFTER_RAISE,
     FRAG_LEDGER_WRITE_AFTER_RUN,
     GATE_HOLD,
     GENESIS_PREV_HASH,
@@ -1049,6 +1050,8 @@ def test_ok_call_is_ran_unrecorded_when_ledger_append_fails(
         assert "handler ran" in (failed.error_message or "")
         assert "wasn't recorded" in (failed.error_message or "")
         assert "do not retry under a new id" in (failed.error_message or "")
+        assert "in memory only" in (failed.error_message or "")
+        assert "fresh kernel" in (failed.error_message or "")
         assert failed.details.get("handler_ran") is True
         assert failed.ledger_hash is None
         assert calls["n"] == 1
@@ -1059,6 +1062,7 @@ def test_ok_call_is_ran_unrecorded_when_ledger_append_fails(
         assert view.heading.startswith("Ran, unrecorded.")
         assert "Refused" not in view.heading
         assert "new id" in view.heading
+        assert "fresh kernel" in " ".join(view.paragraphs)
         monkeypatch.undo()
         retry = kernel.call(
             kernel.envelope(
@@ -1073,6 +1077,71 @@ def test_ok_call_is_ran_unrecorded_when_ledger_append_fails(
         assert calls["n"] == 1
     finally:
         kernel.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_ran_unrecorded_hold_is_memory_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, durable: bool
+) -> None:
+    """No receipt row was written, so a fresh kernel runs the same id again."""
+    calls = {"n": 0}
+
+    def handler(name: str, args: dict, call: CallEnvelope) -> dict:
+        calls["n"] += 1
+        return {"echo": args["text"]}
+
+    call_id = "memory-hold"
+    ledger_path = tmp_path / "memory-ledger.jsonl"
+    refusal_path = tmp_path / "memory-log.jsonl" if durable else None
+
+    def fail_append(self, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Ledger, "append", fail_append)
+    first = FragGate(
+        session_id=f"mem-hold-a-{durable}-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger_path,
+        refusal_path=refusal_path,
+    )
+    first.bind_adapter("echo", [_echo_spec()], handler)
+    try:
+        failed = first.call(
+            first.envelope(
+                "echo.say",
+                intent="Say the text back now.",
+                args={"text": "hi"},
+                call_id=call_id,
+            )
+        )
+        assert failed.status == "ran_unrecorded"
+        assert "in memory only" in (failed.error_message or "")
+        assert "fresh kernel" in (failed.error_message or "")
+        assert calls["n"] == 1
+    finally:
+        first.close()
+    monkeypatch.undo()
+
+    second = FragGate(
+        session_id=f"mem-hold-b-{durable}-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger_path,
+        refusal_path=refusal_path,
+    )
+    second.bind_adapter("echo", [_echo_spec()], handler)
+    try:
+        again = second.call(
+            second.envelope(
+                "echo.say",
+                intent="Say the text back now.",
+                args={"text": "hi"},
+                call_id=call_id,
+            )
+        )
+        assert again.status == "ok"
+        assert calls["n"] == 2
+    finally:
+        second.close()
 
 
 @pytest.mark.parametrize("durable", [False, True])
@@ -1438,10 +1507,10 @@ def test_dry_run_ledger_failure_stays_refuse(
 
 
 @pytest.mark.parametrize("durable", [False, True])
-def test_handler_exception_ledger_failure_is_ran_unrecorded(
+def test_handler_exception_ledger_failure_is_ran_raised(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, durable: bool
 ) -> None:
-    """A handler that was entered counts as ran when its receipt is not recorded."""
+    """A handler that raises was entered. The status says raised, and the hold is in memory only."""
     calls = {"n": 0}
 
     def handler(name: str, args: dict, call: CallEnvelope) -> dict:
@@ -1469,12 +1538,19 @@ def test_handler_exception_ledger_failure_is_ran_unrecorded(
                 call_id="blew-ledger-hold",
             )
         )
-        assert failed.status == "ran_unrecorded"
-        assert failed.error_code == FRAG_LEDGER_WRITE_AFTER_RUN
-        assert "handler ran" in (failed.error_message or "")
+        assert failed.status == "ran_raised"
+        assert failed.status != "ran_unrecorded"
+        assert failed.error_code == FRAG_LEDGER_WRITE_AFTER_RAISE
+        assert "was entered and raised" in (failed.error_message or "")
         assert "wasn't recorded" in (failed.error_message or "")
         assert "new id" in (failed.error_message or "")
+        assert "in memory only" in (failed.error_message or "")
+        assert "fresh kernel" in (failed.error_message or "")
+        assert failed.details.get("handler_raised") is True
         assert calls["n"] == 1
+        view = view_for(failed)
+        assert view.heading.startswith("Raised, unrecorded.")
+        assert "Refused" not in view.heading
     finally:
         kernel.close()
 
@@ -1529,3 +1605,105 @@ def test_claim_failure_after_handler_is_ran_unrecorded(
         assert calls["n"] == 1
     finally:
         kernel.close()
+
+
+def test_legacy_blank_wrong_prev_hash_fails_closed(tmp_path: Path) -> None:
+    """A legacy blank line whose prev_hash skips the chain fails closed.
+
+    The body hash matches the exact bytes. Dropping the prev-link check in
+    ``_legacy_blank_links`` would load this line.
+    """
+    wrong_prev = "f" * 64
+    body = {"call_id": " ", "prev_hash": wrong_prev, "ts": "2026-01-01T00:00:00Z"}
+    digest = sha256_hex(body)
+    stored = dict(body)
+    stored["hash"] = digest
+    line = canonical_dumps(stored)
+    assert wrong_prev != GENESIS_PREV_HASH
+    assert _exact_body_digest(line, digest) == digest
+    raw = (line + "\n").encode("utf-8")
+    log = tmp_path / "wrong-prev.jsonl"
+    log.write_bytes(raw)
+    gate = DecisionGate(refusal_path=log)
+    with pytest.raises(FragGateError) as exc:
+        gate.evaluate(_call("after-wrong-prev", intent=_INTENT), _PING)
+    assert exc.value.code == FG_ERR
+    assert exc.value.hold == REFUSAL_LOG_HOLD
+    assert "does not link" in exc.value.message
+    assert gate.legacy_marks == ()
+    assert log.read_bytes() == raw
+
+    kernel = FragGate(
+        session_id=f"wrong-prev-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=tmp_path / "wrong-prev-ledger.jsonl",
+        refusal_path=log,
+    )
+    try:
+        out = kernel.call(
+            kernel.envelope("runtime.ping", intent=_INTENT, call_id="after-wrong-prev")
+        )
+        assert out.status == "refuse"
+        assert out.error_code == FG_ERR
+        assert kernel.ledger.records()[-1].hold == REFUSAL_LOG_HOLD
+    finally:
+        kernel.close()
+
+
+def _line_with_repeated_call_id(first: str, second: str, prev: str) -> bytes:
+    """Canonical record of ``second``, with an earlier ``call_id`` key inserted.
+
+    ``json.loads`` keeps ``second``. The stored hash matches that last-wins body.
+    """
+    body = {"call_id": second, "prev_hash": prev, "ts": "2026-01-01T00:00:00Z"}
+    digest = sha256_hex(body)
+    stored = dict(body)
+    stored["hash"] = digest
+    canonical = canonical_dumps(stored)
+    prefix = '{"call_id":' + json.dumps(first) + ","
+    assert canonical.startswith('{"call_id":')
+    return (prefix + canonical[1:] + "\n").encode("utf-8")
+
+
+def test_repeated_call_id_key_fails_closed(tmp_path: Path) -> None:
+    """A line with two call_id keys fails closed. Last-wins must not load it."""
+    import hashlib
+
+    # Last key is whitespace. The hash matches the exact bytes with the hash
+    # field removed, so the legacy path would accept it and hide victim-id.
+    body_bytes = (
+        b'{"call_id":"victim-id","call_id":" ","prev_hash":"'
+        + GENESIS_PREV_HASH.encode("ascii")
+        + b'","ts":"2026-01-01T00:00:00Z"}'
+    )
+    digest = hashlib.sha256(body_bytes).hexdigest()
+    legacy = (
+        b'{"call_id":"victim-id","call_id":" ","hash":"'
+        + digest.encode("ascii")
+        + b'","prev_hash":"'
+        + GENESIS_PREV_HASH.encode("ascii")
+        + b'","ts":"2026-01-01T00:00:00Z"}\n'
+    )
+    assert _exact_body_digest(legacy.decode("utf-8").rstrip("\n"), digest) == digest
+    log = tmp_path / "dup-blank.jsonl"
+    log.write_bytes(legacy)
+    gate = DecisionGate(refusal_path=log)
+    with pytest.raises(FragGateError) as exc:
+        gate.evaluate(_call("after-dup", intent=_INTENT), _PING)
+    assert exc.value.code == FG_ERR
+    assert "repeats call_id" in exc.value.message
+    assert exc.value.hold == REFUSAL_LOG_HOLD
+    assert "victim-id" not in gate._refused_call_ids
+    assert gate.legacy_marks == ()
+
+    # Last key is a real id. Canonical rehash of the last-wins body matches,
+    # so skipping the duplicate check would refuse only that last id.
+    real = _line_with_repeated_call_id("first-id", "second-id", GENESIS_PREV_HASH)
+    real_log = tmp_path / "dup-real.jsonl"
+    real_log.write_bytes(real)
+    real_gate = DecisionGate(refusal_path=real_log)
+    with pytest.raises(FragGateError) as real_exc:
+        real_gate.evaluate(_call("after-dup-real", intent=_INTENT), _PING)
+    assert "repeats call_id" in real_exc.value.message
+    assert "second-id" not in real_gate._refused_call_ids
+    assert "first-id" not in real_gate._refused_call_ids

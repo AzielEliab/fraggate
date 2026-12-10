@@ -21,6 +21,7 @@ from fraggate.constants import (
     FG_GATE,
     FG_HALLUC_FACT,
     FRAG_LEDGER_WRITE,
+    FRAG_LEDGER_WRITE_AFTER_RAISE,
     FRAG_LEDGER_WRITE_AFTER_RUN,
     GATE_HOLD,
     MAGIC,
@@ -141,7 +142,8 @@ class FragGate:
         call: CallEnvelope | None = None
         digest = self.registry.digest()
         hold: str | None = None
-        handler_ran = False
+        handler_returned = False
+        handler_raised = False
         try:
             call = CallEnvelope.from_dict(envelope)
             reject_non_utf8_call_id(call)
@@ -171,8 +173,12 @@ class FragGate:
                     "would_invoke": True,
                 }
             else:
-                handler_ran = True
-                raw = bound.handler(call.tool, call.args, call)
+                try:
+                    raw = bound.handler(call.tool, call.args, call)
+                except Exception:
+                    handler_raised = True
+                    raise
+                handler_returned = True
             result, claims, artifacts, extra_grounding = self._normalize_handler(raw)
             if call.claims:
                 claims = list(call.claims) + claims
@@ -238,13 +244,36 @@ class FragGate:
             if refused_id:
                 self.gate.block_call_id(refused_id)
             reason = getattr(exc, "strerror", None) or str(exc)
-            if handler_ran:
-                # The side effect already happened. Callers must not retry under a new id.
+            memory_hold = (
+                " This hold is in memory only: a restart or a fresh kernel runs this id again."
+            )
+            if handler_returned:
+                # The handler returned. Callers must not retry under a new id.
+                # A later process does not see this id, because no row was written.
                 return ResultEnvelope.ran_unrecorded(
                     call,
                     FRAG_LEDGER_WRITE_AFTER_RUN,
-                    "handler ran and its receipt wasn't recorded; do not retry under a new id",
+                    (
+                        "handler ran and its receipt wasn't recorded; "
+                        "do not retry under a new id."
+                        + memory_hold
+                    ),
                     details={"reason": reason, "handler_ran": True},
+                    registry_digest=digest,
+                    session_id=self.session_id,
+                    tool=envelope_out.tool,
+                    call_id=refused_id or None,
+                )
+            if handler_raised:
+                return ResultEnvelope.ran_raised(
+                    call,
+                    FRAG_LEDGER_WRITE_AFTER_RAISE,
+                    (
+                        "the handler was entered and raised; its receipt wasn't recorded; "
+                        "do not retry under a new id."
+                        + memory_hold
+                    ),
+                    details={"reason": reason, "handler_raised": True},
                     registry_digest=digest,
                     session_id=self.session_id,
                     tool=envelope_out.tool,

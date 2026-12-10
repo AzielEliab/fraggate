@@ -370,12 +370,28 @@ def _missing_id_error(lineno: int) -> FragGateError:
     )
 
 
-def _exact_body_digest(line: str, digest: str) -> str | None:
-    """SHA-256 of this record's exact UTF-8 bytes with the hash field removed.
+class _DuplicateCallId(Exception):
+    """A refusal line repeated the call_id key. Last-wins would hide one of them."""
 
-    The refusal log is hash-linked. The writer hashes those body bytes, then
-    writes them back with the hash field inserted. Padding outside the JSON
-    record is not part of this byte string. ``call_id`` is not rewritten first.
+
+def _loads_refusal_line(line: str) -> Any:
+    """Parse one refusal record. A repeated call_id key fails closed."""
+
+    def hook(pairs: list[tuple[Any, Any]]) -> dict[str, Any]:
+        if sum(1 for key, _ in pairs if key == "call_id") > 1:
+            raise _DuplicateCallId()
+        return dict(pairs)
+
+    return json.loads(line, object_pairs_hook=hook)
+
+
+def _exact_body_digest(line: str, digest: str) -> str | None:
+    """SHA-256 of a legacy blank record's exact UTF-8 bytes with hash removed.
+
+    Used for a legacy blank line only. A non-blank line is checked as canonical
+    JSON of the parsed body. The writer hashes the body, then writes it back
+    with the hash field inserted. Padding outside the JSON record is not part
+    of this byte string. ``call_id`` is not rewritten first.
     """
     if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
         return None
@@ -415,7 +431,13 @@ def _parse_refusal_text(text: str) -> tuple[set[str], str, tuple[str, ...]]:
         if not line:
             continue
         try:
-            data = json.loads(line)
+            data = _loads_refusal_line(line)
+        except _DuplicateCallId as exc:
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log line {lineno} repeats call_id; refusing to treat the log as empty",
+                hold=REFUSAL_LOG_HOLD,
+            ) from exc
         except json.JSONDecodeError as exc:
             raise FragGateError(
                 FG_ERR,

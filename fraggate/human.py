@@ -5,7 +5,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from fraggate.constants import AUTHOR, MAGIC, PAPER, STATUS_RAN_UNRECORDED, VERSION
+from fraggate.constants import (
+    AUTHOR,
+    MAGIC,
+    PAPER,
+    STATUS_RAN_RAISED,
+    STATUS_RAN_UNRECORDED,
+    VERSION,
+)
 from fraggate.envelopes import ResultEnvelope
 
 _NEXT = {
@@ -19,6 +26,7 @@ _NEXT = {
     "FG-ERR": "fraggate --help",
     "FRAG-LEDGER-WRITE": "fraggate --help",
     "FRAG-LEDGER-WRITE-AFTER-RUN": "fraggate --help",
+    "FRAG-LEDGER-WRITE-AFTER-RAISE": "fraggate --help",
 }
 
 _FRIENDLY = {
@@ -172,7 +180,7 @@ def view_for(
     doctor: bool = False,
     ledger_path: str | None = None,
 ) -> HumanView:
-    if result.status == STATUS_RAN_UNRECORDED:
+    if result.status in (STATUS_RAN_UNRECORDED, STATUS_RAN_RAISED):
         return _ran_unrecorded_view(result)
     if doctor:
         return _doctor_view(result, ledger_path=ledger_path)
@@ -229,18 +237,27 @@ def _doctor_view(result: ResultEnvelope, *, ledger_path: str | None) -> HumanVie
 
 
 def _ran_unrecorded_view(result: ResultEnvelope) -> HumanView:
+    raised = result.status == STATUS_RAN_RAISED
     message = (
         result.error_message
-        or "The handler ran and its receipt wasn't recorded. Do not retry under a new id."
+        or (
+            "The handler was entered and raised. Its receipt wasn't recorded."
+            if raised
+            else "The handler ran and its receipt wasn't recorded."
+        )
     ).strip()
     fields: list[tuple[str, str]] = []
     if result.error_code:
         fields.append(("Code", result.error_code))
     if result.tool:
         fields.append(("Tool", result.tool))
+    label = "Raised, unrecorded." if raised else "Ran, unrecorded."
     return HumanView(
-        heading=f"Ran, unrecorded. {message}",
-        paragraphs=("Do not retry this call under a new id.",),
+        heading=f"{label} {message}",
+        paragraphs=(
+            "Do not retry this call under a new id.",
+            "This hold is in memory only. A restart or a fresh kernel runs this id again.",
+        ),
         fields=tuple(fields),
         next_command=_NEXT.get(result.error_code or "", "fraggate --help"),
         ok=False,

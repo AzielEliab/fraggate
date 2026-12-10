@@ -134,7 +134,8 @@ Builtins only: `runtime.ping`, `registry.list`, `registry.verify`, `claim.check`
 | `FG-EXPORT` | Export without `allow_export` |
 | `FG-ERR` | Bad envelope or kernel fault. Includes a durable-mode `call_id` over 128 characters, a blank `call_id`, or a `call_id` that is not valid UTF-8 (a lone surrogate, including beside other characters such as `é` or U+2028). That refusal still writes one ledger record, and reopening the ledger verifies. Also a refusal log at its byte cap. The refusal log is hash-linked within the file, not externally anchored. A hash-linked whitespace-only line already stored by #15 loads as `legacy_blank_id` and does not block a real id. New blank ids are still refused |
 | `FRAG-LEDGER-WRITE` | The ledger write failed before the handler ran. Status `refuse`. The `call_id` stays refused in this process |
-| `FRAG-LEDGER-WRITE-AFTER-RUN` | The handler ran and its receipt wasn't recorded. Status `ran_unrecorded`. Callers must not retry under a new id |
+| `FRAG-LEDGER-WRITE-AFTER-RUN` | The handler returned and its receipt wasn't recorded. Status `ran_unrecorded`. Callers must not retry under a new id. The hold is in memory only: a restart or a fresh kernel runs that id again |
+| `FRAG-LEDGER-WRITE-AFTER-RAISE` | The handler was entered and raised, and its receipt wasn't recorded. Status `ran_raised`. Callers must not retry under a new id. The hold is in memory only: a restart or a fresh kernel runs that id again |
 | `FG-STUB` | Hosted door: stub op, not live |
 | `FG-UNKNOWN-OP` | Hosted door: name live, op missing or not allowlisted |
 
