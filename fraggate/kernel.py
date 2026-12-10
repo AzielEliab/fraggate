@@ -50,6 +50,7 @@ class FragGate:
         session_id: str,
         operator: str,
         ledger_path: str | Path,
+        refusal_path: str | Path | None = None,
     ) -> None:
         session_id = str(session_id).strip()
         operator = str(operator).strip()
@@ -71,7 +72,10 @@ class FragGate:
         self.paper = PAPER
         self.registry = Registry()
         self.ledger = Ledger(ledger_path)
-        self.gate = DecisionGate()
+        # None: refused call ids stay in this kernel's memory only.
+        # A path: append-only JSONL shared by a restart and other kernels.
+        self.refusal_path = Path(refusal_path) if refusal_path else None
+        self.gate = DecisionGate(refusal_path=self.refusal_path)
         self._closed = False
         for spec in builtin_specs():
             self.registry.bind(spec, self._builtin_handler, adapter=None)

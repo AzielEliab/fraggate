@@ -107,6 +107,8 @@ Five sequential gates, reused as a kernel stub — not a product fork of Decisio
 
 Refuse is typed `FG-GATE`. Export is `FG-EXPORT`, not a lecture.
 
+A refused `call_id` cannot pass on a friendlier reading inside that DecisionGATE instance. Standalone mode keeps those identifiers only in memory: a restart or a second instance does not inherit them. That is weaker continuity than a central Runtime that keeps its own record. Pass `refusal_path` (`FragGate(..., refusal_path=...)` or `DecisionGate(refusal_path=...)`) to append each refused `call_id` to a JSONL file. Each line is canonical JSON with `call_id` and `ts` only. The file is append-only. A restarted gate and any other gate opened on that same path still refuse the id. An unreadable line fails closed so the file is not treated as empty. Deleting or replacing the file drops the ids. This log is not a second ledger; the hash-chained ledger still records each call. The `fraggate` command does not set a refusal log.
+
 ## 9. Ledger
 
 Local JSONL. Previous-hash chained. Genesis `prev_hash` is 64 zero hex characters. Encoding is canonical JSON + SHA-256. The shape follows TemporalLock (hash-chained receipts anyone can verify). FragGate does not fork TemporalLock as a product; it keeps a ledger because a kernel without memory of refuses will hallucinate success.

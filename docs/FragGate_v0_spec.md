@@ -13,7 +13,7 @@ Only legal execution input. Rule 1.
 | `magic` | string | yes | Must be `FGT1` |
 | `version` | string | yes | `0.1.x` |
 | `paper` | string | no | `FG-WP-0.1` (emitted on `to_dict`) |
-| `call_id` | string | yes | UUID; reused after a gate refuse is still a refuse |
+| `call_id` | string | yes | UUID; reused after a gate refuse is still a refuse in that DecisionGATE instance. Standalone mode keeps the id in memory only. A `refusal_path` log keeps it across restart and other instances on that file |
 | `session_id` | string | yes | Must match the kernel session |
 | `operator` | string | yes | Blank → DecisionGATE `FG-GATE` (Responsibility) |
 | `intent` | string | yes | Blank → DecisionGATE `FG-GATE` (Definition) |
@@ -120,7 +120,20 @@ An artifact with neither `digest` nor `ref` is invented. Invented artifacts are 
 | `final_state` | string | `PASS`, `REVISE`, or `BLOCK` |
 | `blocked_at` | string \| null | First failing gate |
 
-`REVISE` and `BLOCK` both refuse the call as `FG-GATE`. The same `call_id` cannot later pass.
+`REVISE` and `BLOCK` both refuse the call as `FG-GATE`. The same `call_id` cannot later pass in that DecisionGATE instance.
+
+## Refusal log (optional)
+
+Standalone FragGate keeps refused `call_id` values in memory only. A new process, or a second `DecisionGate` that was not given a path, does not inherit them.
+
+When `refusal_path` is set, each refusal appends one line of canonical JSON:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `call_id` | string | The refused id. No operator text, intent, or args |
+| `ts` | string | UTC ISO-8601, `Z` |
+
+Lines are not rewritten or removed. Writers take a POSIX file lock so two processes do not interleave a line. A restarted gate and any other gate using that path refuse the id again, including a friendlier reading. An unreadable line fails closed (`FG-ERR` from the kernel) so the log is not treated as empty. The file is local continuity, not a second hash-chained ledger. Removing the file drops the ids. The call ledger is unchanged. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
 
 ## Ledger record
 

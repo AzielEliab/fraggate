@@ -117,6 +117,8 @@ operator intent → CallEnvelope → Registry.require(tool) → Schema check
 
 v0.1 door tools: `runtime.ping`, `registry.list`, `registry.verify`, `claim.check`, `runtime.receipt`. Other tools bind with `bind_adapter`.
 
+A refused `call_id` stays refused for a friendlier retry in that kernel. Standalone mode keeps those ids in memory only, so a restart or a second kernel does not inherit them. Pass `refusal_path` to append the ids to a JSONL file; a later process and any other kernel on that same path still refuse them. The `fraggate` command does not set that path. The refusal file is not a second ledger.
+
 ## Notes
 
 Public identity is **Aziel Eliab**. Aziel Elroi Eliab (Elroi) is an alternate name. GodLock is a product name.
