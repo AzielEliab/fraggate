@@ -130,9 +130,9 @@ Builtins only: `runtime.ping`, `registry.list`, `registry.verify`, `claim.check`
 | `FG-HALLUC-ARTIFACT` | Invented artifact (error, not a draft) |
 | `FG-FRAG-SCHEMA` | Args drifted, or silent spec mutation |
 | `FG-FRAG-ORPHAN` | Name/handler/digest disagree |
-| `FG-GATE` | DecisionGATE refuse; same `call_id` cannot retry friendlier |
+| `FG-GATE` | DecisionGATE refuse; same `call_id` cannot retry friendlier in that kernel. Standalone mode keeps the id in memory unless `refusal_path` is set |
 | `FG-EXPORT` | Export without `allow_export` |
-| `FG-ERR` | Bad envelope or kernel fault |
+| `FG-ERR` | Bad envelope or kernel fault. Includes a durable-mode `call_id` over 128 characters, a `call_id` that is not valid Unicode text, or a refusal log at its byte cap. The refusal log is hash-linked within the file, not externally anchored |
 | `FG-STUB` | Hosted door: stub op, not live |
 | `FG-UNKNOWN-OP` | Hosted door: name live, op missing or not allowlisted |
 

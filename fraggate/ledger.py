@@ -14,6 +14,25 @@ from fraggate.errors import FragGateError
 from fraggate.constants import FG_ERR
 
 
+def _disk_text(value: str) -> str:
+    """UTF-8 text, or an ASCII escape when the string holds a lone surrogate."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "backslashreplace").decode("ascii")
+    return value
+
+
+def _utf8_ready(value: Any) -> Any:
+    if isinstance(value, str):
+        return _disk_text(value)
+    if isinstance(value, Mapping):
+        return {_disk_text(str(key)): _utf8_ready(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_utf8_ready(item) for item in value]
+    return value
+
+
 def _record_hash(payload: Mapping[str, Any]) -> str:
     body = {k: v for k, v in payload.items() if k != "hash"}
     return sha256_hex(body)
@@ -32,9 +51,10 @@ class LedgerRecord:
     error_code: str | None
     registry_digest: str
     payload_digest: str
+    error_message: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "magic": MAGIC,
             "version": VERSION,
             "paper": PAPER,
@@ -50,6 +70,9 @@ class LedgerRecord:
             "registry_digest": self.registry_digest,
             "payload_digest": self.payload_digest,
         }
+        if self.error_message:
+            payload["error_message"] = self.error_message
+        return payload
 
 
 class Ledger:
@@ -76,11 +99,13 @@ class Ledger:
 
     def _load(self) -> None:
         text = self.path.read_text(encoding="utf-8")
-        for line in text.splitlines():
-            line = line.strip()
+        # LF only. U+2028, U+2029, and U+0085 stay inside the record.
+        for line in text.split("\n"):
+            line = line.strip(" \t\r")
             if not line:
                 continue
             data = json.loads(line)
+            message = data.get("error_message")
             self._records.append(
                 LedgerRecord(
                     seq=int(data["seq"]),
@@ -94,6 +119,7 @@ class Ledger:
                     error_code=data.get("error_code"),
                     registry_digest=str(data.get("registry_digest") or ""),
                     payload_digest=str(data.get("payload_digest") or ""),
+                    error_message=str(message) if message else None,
                 )
             )
         self.verify()
@@ -126,11 +152,22 @@ class Ledger:
         error_code: str | None,
         registry_digest: str,
         payload: Mapping[str, Any],
+        error_message: str | None = None,
     ) -> LedgerRecord:
         prev = self.tip
         seq = len(self._records) + 1
         ts = utc_now()
-        payload_digest = sha256_hex(dict(payload))
+        call_id = _disk_text(call_id)
+        session_id = _disk_text(session_id)
+        tool = _disk_text(tool)
+        if error_code is not None:
+            error_code = _disk_text(error_code)
+        registry_digest = _disk_text(registry_digest)
+        if error_message:
+            error_message = _disk_text(error_message)
+        else:
+            error_message = None
+        payload_digest = sha256_hex(_utf8_ready(dict(payload)))
         unsigned = {
             "magic": MAGIC,
             "version": VERSION,
@@ -146,6 +183,8 @@ class Ledger:
             "registry_digest": registry_digest,
             "payload_digest": payload_digest,
         }
+        if error_message:
+            unsigned["error_message"] = error_message
         digest = sha256_hex(unsigned)
         record = LedgerRecord(
             seq=seq,
@@ -159,6 +198,7 @@ class Ledger:
             error_code=error_code,
             registry_digest=registry_digest,
             payload_digest=payload_digest,
+            error_message=error_message,
         )
         line = canonical_dumps(record.to_dict())
         with self.path.open("a", encoding="utf-8") as fh:

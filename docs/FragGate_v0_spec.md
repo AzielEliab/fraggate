@@ -13,7 +13,7 @@ Only legal execution input. Rule 1.
 | `magic` | string | yes | Must be `FGT1` |
 | `version` | string | yes | `0.1.x` |
 | `paper` | string | no | `FG-WP-0.1` (emitted on `to_dict`) |
-| `call_id` | string | yes | UUID; reused after a gate refuse is still a refuse |
+| `call_id` | string | yes | UUID; reused after a gate refuse is still a refuse in that DecisionGATE instance. Standalone mode keeps the id in memory only and does not cap its length. With `refusal_path`, longer than 128 characters is `FG-ERR`. That log keeps the id across restart and other instances on the file |
 | `session_id` | string | yes | Must match the kernel session |
 | `operator` | string | yes | Blank → DecisionGATE `FG-GATE` (Responsibility) |
 | `intent` | string | yes | Blank → DecisionGATE `FG-GATE` (Definition) |
@@ -120,7 +120,26 @@ An artifact with neither `digest` nor `ref` is invented. Invented artifacts are 
 | `final_state` | string | `PASS`, `REVISE`, or `BLOCK` |
 | `blocked_at` | string \| null | First failing gate |
 
-`REVISE` and `BLOCK` both refuse the call as `FG-GATE`. The same `call_id` cannot later pass.
+`REVISE` and `BLOCK` both refuse the call as `FG-GATE`. The same `call_id` cannot later pass in that DecisionGATE instance.
+
+## Refusal log (optional)
+
+Standalone FragGate keeps refused `call_id` values in memory only. A new process, or a second `DecisionGate` that was not given a path, does not inherit them.
+
+When `refusal_path` is set, each refusal appends one line of canonical JSON:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `call_id` | string | The refused id. In this file, at most 128 characters. No operator text, intent, or args |
+| `prev_hash` | string | Previous line's `hash`. The first line uses 64 zero hex characters |
+| `hash` | string | SHA-256 of the line without `hash` |
+| `ts` | string | UTC ISO-8601, `Z` |
+
+The refusal log is hash-linked within the file, not externally anchored.
+
+Records are split on LF only. U+2028, U+2029, and U+0085 inside a `call_id` stay in that record.
+
+Committed lines stay as written. Writers take a POSIX file lock for the whole read-and-append. If an append fails, the file is truncated back to the pre-append offset and synced under that same lock, and the id stays refused for the rest of that process. A final line with no trailing newline is an uncommitted tail: it is dropped, and earlier ids are kept. A damaged line that already ends with a newline fails closed (`FG-ERR`) so the log is not treated as empty. In durable mode, `call_id` over 128 characters is `FG-ERR` and is not stored. Memory-only mode does not apply that cap. The file cap is 1048576 bytes; a new refusal that would pass the cap is `FG-ERR` and is not written. A `call_id` that is not valid Unicode text is `FG-ERR`. Removing the file drops the ids. The `fraggate` command does not set a refusal log. Without a POSIX lock the durable path fails closed; memory-only mode does not need one.
 
 ## Ledger record
 
@@ -140,10 +159,11 @@ Local JSONL, previous-hash chained. TemporalLock-shaped, not a product fork.
 | `tool` | string | |
 | `status` | string | `ok` or `refuse` |
 | `error_code` | string \| null | |
+| `error_message` | string | Present on a refusal. Omitted on success, and on records written before this field. A refusal-log failure says `refusal log`; a wrong session does not, and does not permanently refuse the id |
 | `registry_digest` | string | Digest at append time |
 | `payload_digest` | string | Canonical hash of the ResultEnvelope |
 
-Append is mandatory on success and on refuse.
+Append is mandatory on success and on refuse. Lines are split on LF only, same as the refusal log, so U+2028, U+2029, and U+0085 inside a field do not break the next load.
 
 ## Pipeline order
 

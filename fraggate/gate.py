@@ -3,24 +3,48 @@
 Five sequential gates: Definition, Evidence, Impact, Integrity, Responsibility.
 Refuse is typed FG-GATE. No retry under a friendlier reading of the same call_id.
 Destructive requires intent + the destructive flag. Export is FG-EXPORT, not a sermon.
+
+Standalone mode (no refusal_path) keeps refused call ids only in this process's
+memory. A restart or a second DecisionGate does not inherit them. Pass
+refusal_path to append those ids to a JSONL file so a later process can keep
+the no-retry rule. The refusal log is hash-linked within the file, not
+externally anchored.
+
+A failed append is truncated back to the offset from before the write, and the
+id stays refused in this process. A final line with no trailing newline is an
+uncommitted tail and is dropped. A damaged line that already ends in a newline
+fails closed. In durable mode, call_id length and the file size are capped.
 """
 
 from __future__ import annotations
 
+import errno
+import json
+import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterator
 
+from fraggate.canon import canonical_dumps, sha256_hex
 from fraggate.constants import (
     BLOCK,
     BUILTIN_TOOLS,
+    FG_ERR,
     FG_EXPORT,
     FG_GATE,
     GATE_NAMES,
+    GENESIS_PREV_HASH,
     PASS,
     REVISE,
 )
-from fraggate.envelopes import CallEnvelope, ToolSpec
-from fraggate.errors import FragRefuse
+from fraggate.envelopes import CallEnvelope, ToolSpec, utc_now
+from fraggate.errors import FragGateError, FragRefuse
+
+# UUID text is 36 characters. Longer ids are refused before they are stored.
+REFUSAL_CALL_ID_MAX = 128
+# Byte cap for the optional refusal log. A new refusal past this cap is not written.
+REFUSAL_LOG_MAX_BYTES = 1_048_576
 
 
 @dataclass
@@ -48,32 +72,51 @@ class GateReport:
 
 
 class DecisionGate:
-    """Kernel-embedded five-gate filter. Not the DecisionGATE product fork."""
+    """Kernel-embedded five-gate filter. Not the DecisionGATE product fork.
 
-    def __init__(self) -> None:
+    ``refusal_path`` is optional. Omit it and refused call ids live only in
+    this object's memory: standalone mode, with no length cap. Set it and each
+    refusal is appended as one canonical JSON line (``call_id``, ``prev_hash``,
+    ``hash``, ``ts``). The refusal log is hash-linked within the file, not
+    externally anchored. Committed lines stay put. A failed append is removed,
+    and the id stays in memory. A trailing partial line is not a committed id.
+    """
+
+    def __init__(self, refusal_path: str | Path | None = None) -> None:
         self._refused_call_ids: set[str] = set()
+        self.refusal_path: Path | None = Path(refusal_path) if refusal_path else None
+
+    def block_call_id(self, call_id: str) -> None:
+        """Remember a refusal for the rest of this process, even if the log missed it."""
+        self._refused_call_ids.add(call_id)
 
     def evaluate(self, call: CallEnvelope, spec: ToolSpec) -> GateReport:
+        reject_non_utf8_call_id(call)
+        if self.refusal_path is None:
+            return self._evaluate_body(call, spec, fd=None, tip=None)
+        _reject_oversize_call_id(call)
+        self.refusal_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with self._exclusive() as fd:
+                loaded, tip = _load_refusal_state(fd)
+                self._refused_call_ids.update(loaded)
+                return self._evaluate_body(call, spec, fd=fd, tip=tip)
+        except OSError as exc:
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log could not be read or appended ({exc.strerror or exc})",
+            ) from exc
+
+    def _evaluate_body(
+        self,
+        call: CallEnvelope,
+        spec: ToolSpec,
+        *,
+        fd: int | None,
+        tip: str | None,
+    ) -> GateReport:
         if call.call_id in self._refused_call_ids:
-            report = GateReport(
-                lineage=[
-                    GateResult(
-                        name="Integrity",
-                        state=BLOCK,
-                        feedback=(
-                            "Same call_id was already refused. "
-                            "No retry under a friendlier reading."
-                        ),
-                    )
-                ],
-                final_state=BLOCK,
-                blocked_at="Integrity",
-            )
-            raise FragRefuse(
-                FG_GATE,
-                "DecisionGATE refused: no retry under a friendlier reading",
-                {"gate": report.to_dict(), "call_id": call.call_id},
-            )
+            raise _already_refused(call)
 
         lineage: list[GateResult] = []
         for name, fn in (
@@ -91,7 +134,7 @@ class DecisionGate:
                     final_state=result.state,
                     blocked_at=name,
                 )
-                self._refused_call_ids.add(call.call_id)
+                self._remember_refusal(call.call_id, fd, tip)
                 raise FragRefuse(
                     FG_GATE,
                     f"DecisionGATE refused at {name}: {result.feedback}",
@@ -99,6 +142,30 @@ class DecisionGate:
                 )
 
         return GateReport(lineage=lineage, final_state=PASS)
+
+    def _remember_refusal(self, call_id: str, fd: int | None, tip: str | None) -> None:
+        # Keep the id even when the append fails, so a later retry in this
+        # process cannot pass on a friendlier reading.
+        already = call_id in self._refused_call_ids
+        self._refused_call_ids.add(call_id)
+        if fd is None or self.refusal_path is None or already:
+            return
+        _append_refusal_line(fd, call_id, self.refusal_path, tip or GENESIS_PREV_HASH)
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[int]:
+        path = self.refusal_path
+        if path is None:
+            raise FragGateError(FG_ERR, "refusal log path is not set")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            _flock(fd, exclusive=True)
+            try:
+                yield fd
+            finally:
+                _flock(fd, exclusive=False)
+        finally:
+            os.close(fd)
 
     def check_export(self, call: CallEnvelope, spec: ToolSpec) -> None:
         if spec.export and not call.allow_export:
@@ -169,6 +236,210 @@ class DecisionGate:
             state=PASS,
             feedback=f"Operator named: {call.operator.strip()}.",
         )
+
+
+def _already_refused(call: CallEnvelope) -> FragRefuse:
+    report = GateReport(
+        lineage=[
+            GateResult(
+                name="Integrity",
+                state=BLOCK,
+                feedback=(
+                    "Same call_id was already refused. "
+                    "No retry under a friendlier reading."
+                ),
+            )
+        ],
+        final_state=BLOCK,
+        blocked_at="Integrity",
+    )
+    return FragRefuse(
+        FG_GATE,
+        "DecisionGATE refused: no retry under a friendlier reading",
+        {"gate": report.to_dict(), "call_id": call.call_id},
+    )
+
+
+def reject_non_utf8_call_id(call: CallEnvelope) -> None:
+    """Lone surrogates cannot be stored as UTF-8. Refuse before any encode."""
+    try:
+        call.call_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FragRefuse(
+            FG_ERR,
+            "call_id is not valid Unicode text and cannot be stored",
+        ) from exc
+
+
+def _reject_oversize_call_id(call: CallEnvelope) -> None:
+    length = len(call.call_id)
+    if length <= REFUSAL_CALL_ID_MAX:
+        return
+    raise FragRefuse(
+        FG_ERR,
+        f"call_id length {length} exceeds the cap of {REFUSAL_CALL_ID_MAX}",
+        {"cap": REFUSAL_CALL_ID_MAX, "call_id_length": length},
+    )
+
+
+def _read_fd_bytes(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        block = os.read(fd, 65536)
+        if not block:
+            break
+        chunks.append(block)
+    return b"".join(chunks)
+
+
+def _committed_prefix(raw: bytes) -> bytes:
+    """Bytes up to the last full line. A tail with no newline is uncommitted."""
+    if not raw or raw.endswith(b"\n"):
+        return raw
+    newline = raw.rfind(b"\n")
+    if newline < 0:
+        return b""
+    return raw[: newline + 1]
+
+
+def _load_refusal_state(fd: int) -> tuple[set[str], str]:
+    raw = _read_fd_bytes(fd)
+    committed = _committed_prefix(raw)
+    ids, tip = _parse_refusal_text(_decode_committed(committed))
+    if len(committed) != len(raw):
+        os.ftruncate(fd, len(committed))
+        os.fsync(fd)
+    return ids, tip
+
+
+def _decode_committed(committed: bytes) -> str:
+    try:
+        return committed.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FragGateError(
+            FG_ERR,
+            "refusal log has an unreadable committed line; refusing to treat the log as empty",
+        ) from exc
+
+
+def _parse_refusal_text(text: str) -> tuple[set[str], str]:
+    found: set[str] = set()
+    prev = GENESIS_PREV_HASH
+    # Split on LF only. U+2028, U+2029, and U+0085 are legal inside a call_id
+    # and must not start a new record.
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        line = line.strip(" \t\r")
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log line {lineno} is unreadable; refusing to treat the log as empty",
+            ) from exc
+        if not isinstance(data, dict):
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log line {lineno} is unreadable; refusing to treat the log as empty",
+            )
+        call_id = data.get("call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log line {lineno} has no call_id; refusing to treat the log as empty",
+            )
+        link = data.get("prev_hash")
+        digest = data.get("hash")
+        if link != prev or not isinstance(digest, str):
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
+            )
+        body = {key: value for key, value in data.items() if key != "hash"}
+        if sha256_hex(body) != digest:
+            raise FragGateError(
+                FG_ERR,
+                f"refusal log line {lineno} does not link to the previous line; refusing to treat the log as empty",
+            )
+        found.add(call_id)
+        prev = digest
+    return found, prev
+
+
+def _flock(fd: int, *, exclusive: bool) -> None:
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise FragGateError(
+            FG_ERR,
+            "refusal log needs a POSIX file lock; standalone memory mode does not",
+        ) from exc
+    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_UN)
+
+
+def _refusal_payload(call_id: str, prev_hash: str, ts: str) -> bytes:
+    body = {"call_id": call_id, "prev_hash": prev_hash, "ts": ts}
+    body["hash"] = sha256_hex(body)
+    try:
+        return (canonical_dumps(body) + "\n").encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FragRefuse(
+            FG_ERR,
+            "call_id is not valid Unicode text and cannot be stored",
+        ) from exc
+
+
+def _append_refusal_line(fd: int, call_id: str, path: Path, prev_hash: str) -> None:
+    payload = _refusal_payload(call_id, prev_hash, utc_now())
+    start = os.lseek(fd, 0, os.SEEK_END)
+    if start >= REFUSAL_LOG_MAX_BYTES or start + len(payload) > REFUSAL_LOG_MAX_BYTES:
+        raise FragGateError(
+            FG_ERR,
+            (
+                f"refusal log is at its {REFUSAL_LOG_MAX_BYTES}-byte cap; "
+                "this refusal was not appended"
+            ),
+        )
+    try:
+        view = payload
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            view = view[written:]
+        os.fsync(fd)
+    except Exception:
+        try:
+            _rollback_append(fd, start)
+        except Exception as rollback_exc:
+            raise FragGateError(
+                FG_ERR,
+                "refusal log append failed and the partial line could not be removed",
+            ) from rollback_exc
+        raise
+    _fsync_dir(path.parent)
+
+
+def _rollback_append(fd: int, offset: int) -> None:
+    """Drop a partial append. Caller already holds the refusal-log lock."""
+    os.ftruncate(fd, offset)
+    os.fsync(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory sync after the refusal line itself has been synced."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        return
+    finally:
+        os.close(fd)
 
 
 assert GATE_NAMES == (
