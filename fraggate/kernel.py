@@ -18,10 +18,12 @@ from fraggate.constants import (
     BUILTIN_TOOLS,
     FG_ERR,
     FG_FRAG_ORPHAN,
+    FG_GATE,
     FG_HALLUC_FACT,
     MAGIC,
     PAPER,
     STATUS_OK,
+    STATUS_REFUSE,
     VERSION,
 )
 from fraggate.envelopes import (
@@ -34,7 +36,7 @@ from fraggate.envelopes import (
     new_id,
 )
 from fraggate.errors import FragGateError, FragRefuse
-from fraggate.gate import DecisionGate
+from fraggate.gate import DecisionGate, reject_non_utf8_call_id
 from fraggate.ledger import Ledger
 from fraggate.registry import Handler, Registry
 
@@ -136,6 +138,9 @@ class FragGate:
         digest = self.registry.digest()
         try:
             call = CallEnvelope.from_dict(envelope)
+            reject_non_utf8_call_id(call)
+            if self._ledger_blocks_call(call.call_id):
+                self.gate.block_call_id(call.call_id)
             if call.session_id != self.session_id:
                 raise FragRefuse(
                     FG_ERR,
@@ -281,6 +286,21 @@ class FragGate:
             for g in (grounding_raw or [])
         ]
         return result, claims, artifacts, grounding
+
+    def _ledger_blocks_call(self, call_id: str) -> bool:
+        """Durable mode: a prior refuse receipt keeps the id refused in this process.
+
+        Covers a gate refuse and a refusal-log failure (FG-ERR) whose line never
+        landed. Memory-only mode does not consult the ledger for this rule.
+        """
+        if self.refusal_path is None:
+            return False
+        for rec in self.ledger.records():
+            if rec.call_id != call_id or rec.status != STATUS_REFUSE:
+                continue
+            if rec.error_code in (FG_GATE, FG_ERR):
+                return True
+        return False
 
     def _ensure_open(self) -> None:
         if self._closed:

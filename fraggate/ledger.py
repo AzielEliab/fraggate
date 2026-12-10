@@ -14,6 +14,25 @@ from fraggate.errors import FragGateError
 from fraggate.constants import FG_ERR
 
 
+def _disk_text(value: str) -> str:
+    """UTF-8 text, or an ASCII escape when the string holds a lone surrogate."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "backslashreplace").decode("ascii")
+    return value
+
+
+def _utf8_ready(value: Any) -> Any:
+    if isinstance(value, str):
+        return _disk_text(value)
+    if isinstance(value, Mapping):
+        return {_disk_text(str(key)): _utf8_ready(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_utf8_ready(item) for item in value]
+    return value
+
+
 def _record_hash(payload: Mapping[str, Any]) -> str:
     body = {k: v for k, v in payload.items() if k != "hash"}
     return sha256_hex(body)
@@ -130,7 +149,13 @@ class Ledger:
         prev = self.tip
         seq = len(self._records) + 1
         ts = utc_now()
-        payload_digest = sha256_hex(dict(payload))
+        call_id = _disk_text(call_id)
+        session_id = _disk_text(session_id)
+        tool = _disk_text(tool)
+        if error_code is not None:
+            error_code = _disk_text(error_code)
+        registry_digest = _disk_text(registry_digest)
+        payload_digest = sha256_hex(_utf8_ready(dict(payload)))
         unsigned = {
             "magic": MAGIC,
             "version": VERSION,
