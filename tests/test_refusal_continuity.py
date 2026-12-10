@@ -19,9 +19,17 @@ import pytest
 from fraggate import FragGate, FragGateError, FragRefuse
 from fraggate.builtins import builtin_specs
 from fraggate.canon import canonical_dumps, sha256_hex, sha256_text
-from fraggate.constants import FG_ERR, FG_GATE, GENESIS_PREV_HASH, LEDGER_FIELD_MAX, REFUSAL_LOG_HOLD
+from fraggate.constants import (
+    FG_ERR,
+    FG_GATE,
+    FRAG_LEDGER_WRITE,
+    GATE_HOLD,
+    GENESIS_PREV_HASH,
+    LEDGER_FIELD_MAX,
+    REFUSAL_LOG_HOLD,
+)
 from fraggate.envelopes import CallEnvelope
-from fraggate.gate import REFUSAL_CALL_ID_MAX, DecisionGate, _refusal_payload
+from fraggate.gate import REFUSAL_CALL_ID_MAX, DecisionGate, _refusal_payload, call_id_is_blank
 from fraggate.kernel import _refusal_log_failure
 from fraggate.ledger import Ledger
 
@@ -875,3 +883,104 @@ def test_ledger_ignores_crlf_and_blank_padding(tmp_path: Path) -> None:
         assert len(again.ledger) == 1
     finally:
         again.close()
+
+
+@pytest.mark.parametrize("call_id", [" ", "\u2028", "\u2029", "\u0085", "\u000b"])
+def test_whitespace_call_id_is_not_written(tmp_path: Path, call_id: str) -> None:
+    """Blank ids are refused before a line is written, and the log still loads."""
+    assert call_id_is_blank(call_id) is True
+    log = tmp_path / "blank.jsonl"
+    kernel = FragGate(
+        session_id=f"blank-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=tmp_path / "blank-ledger.jsonl",
+        refusal_path=log,
+    )
+    try:
+        refused = kernel.call(
+            kernel.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="",
+                call_id=call_id,
+            )
+        )
+        assert refused.status == "refuse"
+        assert refused.error_code == FG_ERR
+        assert "empty" in (refused.error_message or "")
+        assert not log.exists()
+        loaded = DecisionGate(refusal_path=log)
+        passed = loaded.evaluate(_call("after-blank", intent=_INTENT), _PING)
+        assert passed.final_state == "PASS"
+        later = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT, call_id="after-blank"))
+        assert later.status == "ok"
+    finally:
+        kernel.close()
+
+
+def test_constants_and_gate_hold_are_pinned(tmp_path: Path) -> None:
+    assert LEDGER_FIELD_MAX == 1024
+    assert REFUSAL_LOG_HOLD == "refusal-log"
+    assert GATE_HOLD == "gate"
+    kernel = FragGate(
+        session_id=f"pin-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=tmp_path / "pin.jsonl",
+        refusal_path=tmp_path / "pin-log.jsonl",
+    )
+    try:
+        refused = _refuse_then_retry(kernel, "pin-id", operator="")
+        assert refused.error_code == FG_GATE
+        assert kernel.ledger.records()[-1].hold == GATE_HOLD
+    finally:
+        kernel.close()
+
+
+def test_both_appends_fail_is_coded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full disk on both appends is FRAG-LEDGER-WRITE, not a raw OSError."""
+    call_id = "dual-fail"
+    log = tmp_path / "dual.jsonl"
+    kernel = FragGate(
+        session_id=f"dual-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=tmp_path / "dual-ledger.jsonl",
+        refusal_path=log,
+    )
+    try:
+
+        def fail_write(fd: int, data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr("fraggate.gate.os.write", fail_write)
+
+        def fail_ledger(self, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr("fraggate.ledger.Ledger.append", fail_ledger)
+        out = kernel.call(
+            kernel.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="",
+                call_id=call_id,
+            )
+        )
+        assert out.status == "refuse"
+        assert out.error_code == FRAG_LEDGER_WRITE
+        assert not log.exists() or log.read_bytes() == b""
+        assert call_id.encode("utf-8") not in (log.read_bytes() if log.exists() else b"")
+        monkeypatch.undo()
+        loaded = DecisionGate(refusal_path=log)
+        assert loaded.evaluate(_call("after-dual", intent=_INTENT), _PING).final_state == "PASS"
+        retry = kernel.call(
+            kernel.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="Aziel Eliab",
+                call_id=call_id,
+            )
+        )
+        assert retry.status == "refuse"
+        assert retry.error_code == FG_GATE
+    finally:
+        kernel.close()

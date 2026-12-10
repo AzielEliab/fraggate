@@ -93,6 +93,8 @@ class DecisionGate:
 
     def evaluate(self, call: CallEnvelope, spec: ToolSpec) -> GateReport:
         reject_non_utf8_call_id(call)
+        if call_id_is_blank(call.call_id):
+            raise FragRefuse(FG_ERR, "call_id is empty")
         if self.refusal_path is None:
             return self._evaluate_body(call, spec, fd=None, tip=None)
         _reject_oversize_call_id(call)
@@ -262,6 +264,15 @@ def _already_refused(call: CallEnvelope) -> FragRefuse:
     )
 
 
+def call_id_is_blank(call_id: object) -> bool:
+    """True when ``call_id`` is missing or only Unicode whitespace.
+
+    Writer and loader both use this. ``str.strip`` treats space, U+000B,
+    U+0085, U+2028, and U+2029 as blank, so those ids are never stored.
+    """
+    return not isinstance(call_id, str) or call_id.strip() == ""
+
+
 def reject_non_utf8_call_id(call: CallEnvelope) -> None:
     """Lone surrogates cannot be stored as UTF-8. Refuse before any encode."""
     try:
@@ -350,7 +361,7 @@ def _parse_refusal_text(text: str) -> tuple[set[str], str]:
                 hold=REFUSAL_LOG_HOLD,
             )
         call_id = data.get("call_id")
-        if not isinstance(call_id, str) or not call_id.strip():
+        if call_id_is_blank(call_id):
             raise FragGateError(
                 FG_ERR,
                 f"refusal log line {lineno} has no call_id; refusing to treat the log as empty",
@@ -401,6 +412,8 @@ def _refusal_payload(call_id: str, prev_hash: str, ts: str) -> bytes:
 
 
 def _append_refusal_line(fd: int, call_id: str, path: Path, prev_hash: str) -> None:
+    if call_id_is_blank(call_id):
+        raise FragRefuse(FG_ERR, "call_id is empty")
     payload = _refusal_payload(call_id, prev_hash, utc_now())
     start = os.lseek(fd, 0, os.SEEK_END)
     if start >= REFUSAL_LOG_MAX_BYTES or start + len(payload) > REFUSAL_LOG_MAX_BYTES:

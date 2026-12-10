@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -228,9 +229,25 @@ class Ledger:
             hold=hold,
         )
         line = canonical_dumps(record.to_dict())
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.write("\n")
-            fh.flush()
+        start = self.path.stat().st_size if self.path.is_file() else 0
+        try:
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            try:
+                fd = os.open(self.path, os.O_RDWR)
+            except OSError:
+                raise
+            try:
+                os.ftruncate(fd, start)
+                os.fsync(fd)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+            raise
         self._records.append(record)
         return record

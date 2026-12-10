@@ -43,6 +43,7 @@ FG_FRAG_ORPHAN = "FG-FRAG-ORPHAN"
 FG_GATE = "FG-GATE"
 FG_EXPORT = "FG-EXPORT"
 FG_ERR = "FG-ERR"
+FRAG_LEDGER_WRITE = "FRAG-LEDGER-WRITE"
 
 ERROR_CODES = (
     FG_HALLUC_TOOL,
@@ -53,6 +54,7 @@ ERROR_CODES = (
     FG_GATE,
     FG_EXPORT,
     FG_ERR,
+    FRAG_LEDGER_WRITE,
 )
 
 GATE_NAMES = (
@@ -70,7 +72,9 @@ BLOCK = "BLOCK"
 STATUS_OK = "ok"
 STATUS_REFUSE = "refuse"
 
-# Ledger field that marks a refusal-log append/read failure. Not matched as a substring.
+# Ledger field that marks a refusal-log append/read failure. Exact token, not a substring.
 REFUSAL_LOG_HOLD = "refusal-log"
+# Ledger field set when DecisionGATE itself refuses. Exact token.
+GATE_HOLD = "gate"
 # Stored call_id and error_message are cut to this many characters.
 LEDGER_FIELD_MAX = 1024

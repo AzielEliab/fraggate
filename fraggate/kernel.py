@@ -20,6 +20,8 @@ from fraggate.constants import (
     FG_FRAG_ORPHAN,
     FG_GATE,
     FG_HALLUC_FACT,
+    FRAG_LEDGER_WRITE,
+    GATE_HOLD,
     MAGIC,
     PAPER,
     REFUSAL_LOG_HOLD,
@@ -192,7 +194,7 @@ class FragGate:
             )
         except FragRefuse as exc:
             if exc.code == FG_GATE:
-                hold = "gate"
+                hold = GATE_HOLD
             envelope_out = ResultEnvelope.refuse(
                 call,
                 exc.code,
@@ -216,17 +218,32 @@ class FragGate:
                 tool=_peek_tool(envelope) if call is None else call.tool,
             )
 
-        record = self.ledger.append(
-            call_id=envelope_out.call_id,
-            session_id=envelope_out.session_id or self.session_id,
-            tool=envelope_out.tool,
-            status=envelope_out.status,
-            error_code=envelope_out.error_code,
-            registry_digest=digest,
-            payload=envelope_out.to_dict(),
-            error_message=envelope_out.error_message,
-            hold=hold,
-        )
+        try:
+            record = self.ledger.append(
+                call_id=envelope_out.call_id,
+                session_id=envelope_out.session_id or self.session_id,
+                tool=envelope_out.tool,
+                status=envelope_out.status,
+                error_code=envelope_out.error_code,
+                registry_digest=digest,
+                payload=envelope_out.to_dict(),
+                error_message=envelope_out.error_message,
+                hold=hold,
+            )
+        except OSError as exc:
+            refused_id = envelope_out.call_id or (call.call_id if call is not None else "")
+            if refused_id:
+                self.gate.block_call_id(refused_id)
+            return ResultEnvelope.refuse(
+                call,
+                FRAG_LEDGER_WRITE,
+                "ledger write failed; this call_id stays refused in this process",
+                details={"reason": getattr(exc, "strerror", None) or str(exc)},
+                registry_digest=digest,
+                session_id=self.session_id,
+                tool=envelope_out.tool,
+                call_id=refused_id or None,
+            )
         envelope_out.ledger_hash = record.hash
         envelope_out.registry_digest = digest
         if envelope_out.status == STATUS_OK:
@@ -307,7 +324,7 @@ class FragGate:
         for rec in self.ledger.records():
             if rec.call_id != call_id or rec.status != STATUS_REFUSE:
                 continue
-            if rec.error_code == FG_GATE:
+            if rec.hold == GATE_HOLD or rec.error_code == FG_GATE:
                 return True
             if rec.error_code == FG_ERR and _refusal_log_failure(rec.hold):
                 return True
