@@ -69,3 +69,8 @@ BLOCK = "BLOCK"
 
 STATUS_OK = "ok"
 STATUS_REFUSE = "refuse"
+
+# Ledger field that marks a refusal-log append/read failure. Not matched as a substring.
+REFUSAL_LOG_HOLD = "refusal-log"
+# Stored call_id and error_message are cut to this many characters.
+LEDGER_FIELD_MAX = 1024

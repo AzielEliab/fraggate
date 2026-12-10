@@ -154,12 +154,13 @@ Local JSONL, previous-hash chained. TemporalLock-shaped, not a product fork.
 | `prev_hash` | string | Genesis is 64 zero hex chars |
 | `hash` | string | SHA-256 of the record without `hash` |
 | `ts` | string | UTC |
-| `call_id` | string | |
+| `call_id` | string | Stored at most 1024 characters. Longer text keeps a prefix and `sha256:` of the full string |
 | `session_id` | string | |
 | `tool` | string | |
 | `status` | string | `ok` or `refuse` |
 | `error_code` | string \| null | |
-| `error_message` | string | Present on a refusal. Omitted on success, and on records written before this field. A refusal-log failure says `refusal log`; a wrong session does not, and does not permanently refuse the id |
+| `error_message` | string | Present on a refusal, at most 1024 characters, same prefix-and-`sha256:` rule. Omitted on success and on older records |
+| `hold` | string | Optional. `refusal-log` is the only marker that makes an `FG-ERR` keep the `call_id` refused. Other text, including a message that merely contains those words, does not |
 | `registry_digest` | string | Digest at append time |
 | `payload_digest` | string | Canonical hash of the ResultEnvelope |
 

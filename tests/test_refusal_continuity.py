@@ -18,10 +18,12 @@ import pytest
 
 from fraggate import FragGate, FragGateError, FragRefuse
 from fraggate.builtins import builtin_specs
-from fraggate.canon import canonical_dumps, sha256_hex
-from fraggate.constants import FG_ERR, FG_GATE, GENESIS_PREV_HASH
+from fraggate.canon import canonical_dumps, sha256_hex, sha256_text
+from fraggate.constants import FG_ERR, FG_GATE, GENESIS_PREV_HASH, LEDGER_FIELD_MAX, REFUSAL_LOG_HOLD
 from fraggate.envelopes import CallEnvelope
 from fraggate.gate import REFUSAL_CALL_ID_MAX, DecisionGate, _refusal_payload
+from fraggate.kernel import _refusal_log_failure
+from fraggate.ledger import Ledger
 
 _PING = next(spec for spec in builtin_specs() if spec.name == "runtime.ping")
 _INTENT = "Ping FragGate kernel for liveness."
@@ -704,3 +706,172 @@ def test_broken_prev_hash_link_fails_closed(tmp_path: Path) -> None:
     assert exc.value.code == FG_ERR
     assert "does not link" in exc.value.message
     assert log.read_bytes() == original
+
+
+def test_failed_append_blocks_a_fresh_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new kernel refuses the id from the ledger alone, with no same-kernel retry."""
+    call_id = "fresh-kernel-hold"
+    log = tmp_path / "fresh.jsonl"
+    ledger = tmp_path / "fresh-ledger.jsonl"
+    first = FragGate(
+        session_id=f"fresh-a-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+
+        def fail_write(fd: int, data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr("fraggate.gate.os.write", fail_write)
+        failed = _refuse_then_retry(first, call_id, operator="")
+        assert failed.status == "refuse"
+        assert failed.error_code == FG_ERR
+        stored = first.ledger.records()[-1]
+        assert stored.hold == REFUSAL_LOG_HOLD
+        assert stored.error_message
+        assert "refusal log" in stored.error_message
+    finally:
+        first.close()
+
+    second = FragGate(
+        session_id=f"fresh-b-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=log,
+    )
+    try:
+        held = second.call(
+            second.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="Aziel Eliab",
+                call_id=call_id,
+            )
+        )
+        assert held.status == "refuse"
+        assert held.error_code == FG_GATE
+        assert call_id.encode("utf-8") not in log.read_bytes()
+    finally:
+        second.close()
+
+
+def test_refusal_log_failure_marker() -> None:
+    """The hold marker is exact. Message text that mentions a refusal log does not count."""
+    assert _refusal_log_failure(REFUSAL_LOG_HOLD) is True
+    assert _refusal_log_failure(None) is False
+    assert _refusal_log_failure("") is False
+    assert _refusal_log_failure("gate") is False
+    assert _refusal_log_failure("refusal log could not be read or appended") is False
+    assert _refusal_log_failure("operator note: refusal log") is False
+
+
+def test_gate_receipt_blocks_a_new_kernel_without_the_log(tmp_path: Path) -> None:
+    """An FG-GATE ledger receipt holds the id even when the refusal log does not."""
+    call_id = "gate-only"
+    ledger = tmp_path / "gate-only.jsonl"
+    memory = FragGate(
+        session_id=f"gate-mem-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=None,
+    )
+    try:
+        refused = _refuse_then_retry(memory, call_id, operator="")
+        assert refused.error_code == FG_GATE
+    finally:
+        memory.close()
+
+    durable = FragGate(
+        session_id=f"gate-dur-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=ledger,
+        refusal_path=tmp_path / "empty-log.jsonl",
+    )
+    try:
+        held = durable.call(
+            durable.envelope(
+                "runtime.ping",
+                intent=_INTENT,
+                operator="Aziel Eliab",
+                call_id=call_id,
+            )
+        )
+        assert held.status == "refuse"
+        assert held.error_code == FG_GATE
+    finally:
+        durable.close()
+
+
+def test_ledger_bounds_long_fields(tmp_path: Path) -> None:
+    """A multi-megabyte error_message or call_id is stored within the documented cap."""
+    huge_message = "v" * (2 * 1024 * 1024)
+    huge_id = "c" * (2 * 1024 * 1024)
+    path = tmp_path / "bounded.jsonl"
+    ledger = Ledger(path)
+    ledger.append(
+        call_id=huge_id,
+        session_id="s",
+        tool="runtime.ping",
+        status="refuse",
+        error_code=FG_ERR,
+        registry_digest="d",
+        payload={"note": "small"},
+        error_message=huge_message,
+    )
+    ledger.verify()
+    rec = ledger.records()[-1]
+    assert len(rec.call_id) <= LEDGER_FIELD_MAX
+    assert len(rec.error_message or "") <= LEDGER_FIELD_MAX
+    assert f"sha256:{sha256_text(huge_message)}" in (rec.error_message or "")
+    assert f"sha256:{sha256_text(huge_id)}" in rec.call_id
+    assert path.stat().st_size < 20_000
+    reloaded = Ledger(path)
+    reloaded.verify()
+    assert reloaded.records()[-1].error_message == rec.error_message
+
+
+def _pad_record_bytes(line: bytes) -> bytes:
+    """CRLF, trailing space and tab, plus blank CR/space/tab lines."""
+    body = line[:-1] if line.endswith(b"\n") else line
+    return body + b" \t\r\n" + b"\r\n" + b" \n" + b"\t\n"
+
+
+def test_refusal_log_ignores_crlf_and_blank_padding(tmp_path: Path) -> None:
+    log = tmp_path / "padded-log.jsonl"
+    kept = "padded-id"
+    log.write_bytes(_pad_record_bytes(_committed_line(kept)))
+    gate = DecisionGate(refusal_path=log)
+    with pytest.raises(FragRefuse) as exc:
+        gate.evaluate(_call(kept, intent=_INTENT), _PING)
+    assert exc.value.code == FG_GATE
+
+
+def test_ledger_ignores_crlf_and_blank_padding(tmp_path: Path) -> None:
+    path = tmp_path / "padded-ledger.jsonl"
+    kernel = FragGate(
+        session_id=f"pad-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=path,
+        refusal_path=None,
+    )
+    try:
+        out = kernel.call(kernel.envelope("runtime.ping", intent=_INTENT))
+        assert out.status == "ok"
+    finally:
+        kernel.close()
+    path.write_bytes(_pad_record_bytes(path.read_bytes()))
+    again = FragGate(
+        session_id=f"pad-b-{uuid.uuid4()}",
+        operator="Aziel Eliab",
+        ledger_path=path,
+        refusal_path=None,
+    )
+    try:
+        again.ledger.verify()
+        assert len(again.ledger) == 1
+    finally:
+        again.close()
